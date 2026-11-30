@@ -230,15 +230,41 @@ def installed_version(package):
         return None
 
 
+def detected_quantization(llm):
+    """Quantization method vLLM resolved from the checkpoint (None for unquantized)."""
+    for path in (('llm_engine', 'model_config', 'quantization'),
+                 ('llm_engine', 'vllm_config', 'model_config', 'quantization')):
+        value = llm
+        try:
+            for name in path:
+                value = getattr(value, name)
+        except AttributeError:
+            continue
+        return str(value) if value else None
+    return None
+
+
+def compute_capability():
+    try:
+        import torch
+        return '.'.join(map(str, torch.cuda.get_device_capability(0)))
+    except Exception:
+        return None
+
+
 def run_combo(model: str, dtype: str, tp: int, bs: int, prompt: str, prompt_tokens: int, requested_prompt_len: int,
               out_len: int, warmup_s: int, duration_s: int, gpu_mem_util: float | None, revision=None,
-              max_model_len=8192, enable_prefix_caching=None):
+              max_model_len=8192, enable_prefix_caching=None, expected_quantization=None):
     cache_options = {} if enable_prefix_caching is None else {'enable_prefix_caching': enable_prefix_caching}
     if gpu_mem_util is not None:
         cache_options['gpu_memory_utilization'] = gpu_mem_util
     llm = LLM(enforce_eager=True, disable_custom_all_reduce=True, max_model_len=max_model_len, model=model, dtype=dtype, # 'auto' | 'half' | 'float16' | 'bfloat16' | 'float' | 'float32'
         tensor_parallel_size=tp, trust_remote_code=True, disable_log_stats=True,
         revision=revision, tokenizer_revision=revision, seed=SEED, **cache_options)
+    quantization = detected_quantization(llm)
+    if expected_quantization and (quantization or '').lower() != expected_quantization.lower():
+        # A checkpoint loaded without its quantized kernels would benchmark the wrong precision.
+        raise ValueError(f'Expected {expected_quantization} quantization; vLLM loaded {quantization or "none"}')
     sp = SamplingParams(
         temperature=0.0,
         max_tokens=out_len,
@@ -298,6 +324,8 @@ def run_combo(model: str, dtype: str, tp: int, bs: int, prompt: str, prompt_toke
         "gpu_backend": detect_backend(),
         "model": model,
         "dtype": dtype,
+        "quantization": quantization,
+        "compute_capability": compute_capability(),
         "tensor_parallel": tp,
         "batch_size": bs,
         "prompt_len": prompt_tokens,
@@ -386,7 +414,8 @@ def main():
                     row = run_combo(model, dtype, tp, bs, prompt, actual_prompt_tokens, prompt_len,
                                     out_len, args.warmup, args.duration, gpu_mem,
                                     revision=revision, max_model_len=max_model_len,
-                                    enable_prefix_caching=prefix_caching)
+                                    enable_prefix_caching=prefix_caching,
+                                    expected_quantization=cfg.get('expected_quantization'))
                 row.update(vllm_version=actual_version, vllm_build_version=build_version, max_model_len=max_model_len,
                            gpu_memory_utilization=gpu_mem, enable_prefix_caching=prefix_caching, **software)
                 if sampler:

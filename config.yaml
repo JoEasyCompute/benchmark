@@ -79,6 +79,11 @@ llm_infer_matrix:
     image_sizes: [224, 448]
   - model: Qwen/Qwen3-8B
     tensor_parallel_sizes: [1, 2, 4, 8]
+  # Official FP8 checkpoint of the same model, single GPU, same batches as the
+  # bf16 TP=1 cases above. The run fails if vLLM does not load it as FP8.
+  - model: Qwen/Qwen3-8B-FP8
+    tensor_parallel_sizes: [1]
+    quantization: fp8
   - model: Qwen/Qwen3-32B
     revision: "9216db5"
     tensor_parallel_sizes: [4, 8]
@@ -106,13 +111,18 @@ vision_infer:
   batch_sizes: [1, 32]
   sizes: [224]
 
+# Raw tensor-core and memory throughput per GPU. FP8 runs the GEMM case only and
+# is skipped on GPUs older than Ada (compute capability 8.9).
 kernel_bench:
-  enabled: false
-  cases: [gemm, attention, memory]
-  size: 2048
+  enabled: true
+  cases: [gemm, memory]
+  size: 8192
   iterations: 20
-  dtype: float32
+  dtype: bfloat16
+  dtypes: [bfloat16, float8_e4m3fn]
   warmup: 3
+  warmup_s: 10
+  min_duration_s: 30
   heads: 8
   head_dim: 64
 

@@ -10,7 +10,7 @@
 #     memory-bandwidth bound, draws ~270 W on a 5090 and does not respond to
 #     the limit (see the 2026-11 7v13069-vast-02z sweep).
 #
-# Expect roughly 3-4 hours per power limit with repeat: 2; check
+# Expect roughly 4-5 hours per power limit with repeat: 2; check
 # runtime_estimate.json in the first run folder.
 gpu_backend: nvidia
 gpu_include: []
@@ -67,10 +67,20 @@ llm_infer:
 # vLLM throughput at high concurrency. The 4096-token prompts make prompt
 # processing (compute-bound) a large share of the work; 512-token prompts are
 # decode-heavy for comparison.
+#
+# Batch 4 is chat-like traffic. In bf16 it is memory-bound and ignores the power
+# limit; the FP8 checkpoint moves half the bytes per token, so compare the two to
+# see whether quantised serving starts to respond to the limit.
 llm_infer_matrix:
   - model: Qwen/Qwen3-8B
     tensor_parallel_sizes: [1]
-    batch_sizes: [64, 256]
+    batch_sizes: [4, 64, 256]
+    prompt_lens: [512, 4096]
+    output_len: 128
+  - model: Qwen/Qwen3-8B-FP8
+    tensor_parallel_sizes: [1]
+    quantization: fp8
+    batch_sizes: [4, 64, 256]
     prompt_lens: [512, 4096]
     output_len: 128
   - model: Qwen/Qwen3-32B
@@ -95,12 +105,13 @@ sd_infer:
 vision_infer:
   enabled: false
 
-# Control workload: large bf16 matrix multiplies on one GPU.
+# Control workload: large bf16 and FP8 matrix multiplies on one GPU.
 kernel_bench:
   enabled: true
   cases: [gemm]
   size: 8192
   dtype: bfloat16
+  dtypes: [bfloat16, float8_e4m3fn]
   iterations: 20
   warmup: 3
   warmup_s: 60

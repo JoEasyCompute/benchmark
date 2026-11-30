@@ -181,7 +181,7 @@ def main():
             "llm_infer",
             llm_infer,
             {"enabled", "backend", "model", "revision", "dtype", "prompt_len", "output_len", "batch_sizes", "tensor_parallel_sizes", "multi_gpu_mode",
-             "vllm_version", "max_model_len", "enable_prefix_caching", "sample_vram"},
+             "vllm_version", "max_model_len", "enable_prefix_caching", "sample_vram", "expected_quantization"},
             errors,
         )
         if llm_infer.get("backend", "transformers") not in {"transformers", "vllm"}:
@@ -223,7 +223,12 @@ def main():
                 errors.append(f"{label} must be a mapping")
                 continue
             expect_keys(label, entry, {"model", "revision", "image_sizes", "tensor_parallel_sizes",
-                                       "batch_sizes", "prompt_lens", "output_len"}, errors)
+                                       "batch_sizes", "prompt_lens", "output_len", "quantization"}, errors)
+            if "quantization" in entry:
+                if "tensor_parallel_sizes" not in entry:
+                    errors.append(f"{label}.quantization applies only to vLLM (tensor_parallel_sizes) entries")
+                if entry["quantization"] not in ("fp8",):
+                    errors.append(f"{label}.quantization must be fp8")
             if "output_len" in entry and not is_pos_int(entry["output_len"]):
                 errors.append(f"{label}.output_len must be a positive integer")
             model = entry.get("model")

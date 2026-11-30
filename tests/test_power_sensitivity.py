@@ -66,8 +66,11 @@ class PowerSweepConfigTest(unittest.TestCase):
         cases = [c for c in inference_cases(cfg, 8) if c['backend'] == 'vllm']
         self.assertEqual(sorted({(c['model'], c['prompt_len']) for c in cases}),
                          [('Qwen/Qwen3-32B', 512), ('Qwen/Qwen3-32B', 4096),
-                          ('Qwen/Qwen3-8B', 512), ('Qwen/Qwen3-8B', 4096)])
-        self.assertTrue(all(c['batch_sizes'] == [64, 256] for c in cases))
+                          ('Qwen/Qwen3-8B', 512), ('Qwen/Qwen3-8B', 4096),
+                          ('Qwen/Qwen3-8B-FP8', 512), ('Qwen/Qwen3-8B-FP8', 4096)])
+        batches = {c['model']: c['batch_sizes'] for c in cases}
+        self.assertEqual(batches['Qwen/Qwen3-8B'], batches['Qwen/Qwen3-8B-FP8'])
+        self.assertEqual(batches['Qwen/Qwen3-32B'], [64, 256])
         self.assertTrue(all(c['max_model_len'] >= c['prompt_len'] + c['output_len'] for c in cases))
 
     def test_default_config_estimate_is_unchanged_by_new_knobs(self):

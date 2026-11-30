@@ -922,6 +922,12 @@ before synchronized timing.
 | `attention` | Scaled dot-product attention | `4 × heads × size² × head_dim` FLOPs, excluding softmax | `tflops` |
 | `memory` | Copy `size²` elements between device buffers | Read plus write bytes | `bandwidth_gbps` |
 
+`dtypes: [bfloat16, float8_e4m3fn]` runs the cases at each precision. FP8 is
+GEMM-only: E4M3 inputs with unit scales through `torch._scaled_mm`, BF16 output,
+checked against the same sampled CPU reference. It is skipped on GPUs below
+compute capability 8.9, so Ampere rows show `fp8_tensor_cores_unavailable`.
+The default config enables `gemm` and `memory` at 8192 in BF16 and FP8.
+
 ```yaml
 kernel_bench:
   enabled: true
@@ -1092,10 +1098,10 @@ limit, and measures each after a warm-up:
 
 | Suite | Setting |
 | --- | --- |
-| `kernel_bench` | bf16 8192 GEMM, 60 s warm-up, 120 s measured: the control; it must slow down at lower limits |
+| `kernel_bench` | bf16 and FP8 8192 GEMM, 60 s warm-up, 120 s measured: the control; it must slow down at lower limits |
 | `llm_train` | ~600M-parameter model (2048 hidden, 16 layers, seq 1024, batch 8), 60 s warm-up, 180 s measured |
 | `llm_infer` | Qwen3-8B, 64 requests per GPU on all GPUs |
-| `llm_infer_matrix` | vLLM Qwen3-8B (TP1) and Qwen3-32B (TP4) at 64 and 256 concurrent requests, 512- and 4096-token prompts |
+| `llm_infer_matrix` | vLLM Qwen3-8B in bf16 and FP8 (TP1) at 4, 64 and 256 concurrent requests, and Qwen3-32B (TP4) at 64 and 256; 512- and 4096-token prompts |
 | `sd_infer` | 512 and 1024, 4 images per GPU, 60 s warm-up, at least 120 s measured |
 | `blender` | Full resolution, one warm-up render, then repeated renders for at least 120 s, on one GPU and on every GPU independently |
 | `pearlhash` | 300 s warm-up, 600 s measured |
@@ -1115,8 +1121,10 @@ A lower power limit is expected to slow `compute` workloads and leave `memory` a
 `interconnect` workloads largely unchanged. Use the sweep's first run (or the 100%
 run) as `--baseline`.
 
-Low-batch, decode-only LLM inference is left out on purpose: it is limited by
-memory bandwidth and does not respond to the power limit. Expect roughly 3-4
+Low-batch, decode-only bf16 inference is otherwise left out on purpose: it is
+limited by memory bandwidth and does not respond to the power limit. The batch-4
+Qwen3-8B cases stay in as a bf16/FP8 pair: FP8 moves half the bytes per token,
+so it shows whether quantised serving starts to respond. Expect roughly 4-5
 hours per limit with `repeat: 2`; the first run's `runtime_estimate.json` gives
 the estimate for your host. Run `bash run_all.sh --config configs/power-sweep-8gpu.yaml --smoke`
 once before a sweep.
@@ -1130,6 +1138,8 @@ The steady-state controls are available in any config:
 | `sd_infer.iterations`, `sd_infer.warmup_s`, `sd_infer.min_duration_s` | Minimum batches, warm-up and minimum measured time per GPU |
 | `kernel_bench.warmup_s` | Time-based warm-up after the warm-up iterations |
 | `llm_infer_matrix[].batch_sizes`, `prompt_lens`, `output_len` | Per-model overrides of the default `[1, 4]`, `[512]`, `128` |
+| `llm_infer_matrix[].quantization` | `fp8` for a vLLM FP8 checkpoint: the case fails unless vLLM loads it as FP8, and rows record `quantization` and `compute_capability` |
+| `kernel_bench.dtypes` | Run the kernel cases at several precisions; `float8_e4m3fn` runs GEMM only (`torch._scaled_mm`, BF16 output) and is skipped below compute capability 8.9 |
 | `blender.modes` | Any of `single`, `all` (one frame split across GPUs), `per_gpu` (one independent Blender per GPU, sharing a start time after `sync_delay_s`, default 90 s) |
 | `blender.resolution_percentage`, `blender.samples` | Override the scene's render settings |
 | `blender.warmup_renders`, `blender.min_render_s` | Untimed renders first, then repeat renders until the minimum time. `time_s` and `render_time_s` stay per frame; `frames_per_min` and `measured_window_s` describe the window |

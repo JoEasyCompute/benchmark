@@ -43,7 +43,9 @@ def inference_cases(cfg, gpu_count):
                                       tensor_parallel_sizes=[size],
                                       vllm_version=VLLM_VERSION,
                                       max_model_len=max(1024, prompt_len + output_len),
-                                      enable_prefix_caching=False, sample_vram=True))
+                                      enable_prefix_caching=False, sample_vram=True,
+                                      **({'expected_quantization': entry['quantization']}
+                                         if entry.get('quantization') else {})))
             else:
                 modes = ['single', 'replicated'] if gpu_count > 1 and not (smoke or baseline) else ['single']
                 for image_size in entry.get('image_sizes', [0])[:1 if smoke else None]:

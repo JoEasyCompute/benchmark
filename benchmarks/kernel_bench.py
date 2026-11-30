@@ -53,7 +53,7 @@ def check_output(torch, case, inputs, output, dtype):
         raise ValueError('Kernel output contains nonfinite values')
     if case == 'gemm':
         a, b = inputs
-        expected = a[:8].double().cpu() @ b[:, :8].double().cpu()
+        expected = a[:8].float().double().cpu() @ b[:, :8].float().double().cpu()
         actual = output[:8, :8].double().cpu()
     elif case == 'attention':
         q, k, v = inputs
@@ -62,7 +62,8 @@ def check_output(torch, case, inputs, output, dtype):
         actual = output[:, :, :4].double().cpu()
     else:
         expected, actual = inputs[0].cpu(), output.cpu()
-    tol = {'float32': 2e-4, 'float16': 5e-3, 'bfloat16': 5e-2}[dtype]
+    # FP8 products are exact in FP32 accumulation; the error is the BF16 output rounding.
+    tol = {'float32': 2e-4, 'float16': 5e-3, 'bfloat16': 5e-2, 'float8_e4m3fn': 5e-2}[dtype]
     torch.testing.assert_close(actual, expected, rtol=tol, atol=tol)
 
 
@@ -81,7 +82,24 @@ def run(args, row):
     device, dtype, n = torch.device('cuda:0'), getattr(torch, args.dtype), args.size
     backend = 'amd' if torch.version.hip else 'nvidia'
     row.update(gpu_count=1, gpu_backend=backend)
-    if args.case == 'gemm':
+    if args.dtype == 'float8_e4m3fn':
+        if args.case != 'gemm':
+            raise ValueError('float8_e4m3fn is only supported for the gemm case')
+        if backend != 'nvidia' or torch.cuda.get_device_capability(device) < (8, 9):
+            row.update(status='skipped', skip_reason='fp8_tensor_cores_unavailable',
+                       detail='FP8 GEMM needs NVIDIA compute capability 8.9 (Ada) or newer')
+            return
+        if n % 16:
+            raise ValueError('FP8 GEMM size must be a multiple of 16')
+        # torch._scaled_mm takes row-major A and column-major B with float32 scales.
+        a = torch.randn(n, n, device=device).to(dtype)
+        b = torch.randn(n, n, device=device).to(dtype).t()
+        scale = torch.ones((), device=device, dtype=torch.float32)
+        inputs = [a, b]
+        operation = lambda: torch._scaled_mm(a, b, scale_a=scale, scale_b=scale, out_dtype=torch.bfloat16)
+        row.update(fp8_output_dtype='bfloat16', compute_capability='.'.join(
+            map(str, torch.cuda.get_device_capability(device))))
+    elif args.case == 'gemm':
         inputs = [torch.randn(n, n, device=device, dtype=dtype) for _ in range(2)]
         operation = lambda: inputs[0] @ inputs[1]
     elif args.case == 'attention':
@@ -136,7 +154,8 @@ def main(argv=None):
     parser.add_argument('--warmup-s', type=float, default=0.0)
     parser.add_argument('--heads', type=int, default=8)
     parser.add_argument('--head-dim', type=int, default=64)
-    parser.add_argument('--dtype', choices=('float32', 'float16', 'bfloat16'), default='float32')
+    parser.add_argument('--dtype', choices=('float32', 'float16', 'bfloat16', 'float8_e4m3fn'),
+                        default='float32')
     parser.add_argument('--metrics-path', default='results/metrics.jsonl')
     args = parser.parse_args(argv)
     row = dict(benchmark_schema_version=2, suite='kernel_bench', status='failed',
