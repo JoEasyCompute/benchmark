@@ -1063,7 +1063,18 @@ tmux new -s sweep
 bash power_sweep.sh --limits 600,575,540,500,450        # all GPUs
 bash power_sweep.sh --limits 600,500,450 --gpus 0,1,2,3 --seed 42
 bash power_sweep.sh --limits 600,575,540,500,450 --dry-run   # show the order only
+bash power_sweep.sh --percent --limits 100,90,80,70          # share of each GPU's default limit
 ```
+
+Use `--percent` when comparing GPU models. The same wattage is a different share
+of each card's rated power (450 W is the RTX 4090's default but 78% of an RTX
+5090's), so cross-GPU power sensitivity is only comparable at equal percentages.
+With `--percent`, each GPU is set to its own `power.default_limit` × percent and
+verified individually; the manifest records the watts applied per GPU and runs are
+labelled `<N>pct`. The script refuses to start if any value falls outside a GPU's
+allowed range (`power.min_limit`–`power.max_limit`); check those with
+`nvidia-smi -q -d POWER` before choosing the lowest percentage. A watts sweep on
+a host with mixed GPU models prints a warning.
 
 For each limit it runs `sudo nvidia-smi -pl`, checks that every selected GPU
 reports it as the enforced limit (skipping the step if not), idles for
@@ -1088,6 +1099,21 @@ limit, and measures each after a warm-up:
 | `sd_infer` | 512 and 1024, 4 images per GPU, 60 s warm-up, at least 120 s measured |
 | `blender` | Full resolution, one warm-up render, then repeated renders for at least 120 s, on one GPU and on every GPU independently |
 | `pearlhash` | 300 s warm-up, 600 s measured |
+
+The comparison report classifies every workload group by what limits it and adds
+a "Performance by bottleneck class" table: the median and range of performance
+change against the baseline run, per class (positive = faster, whichever way the
+metric runs):
+
+| Class | Workloads |
+| --- | --- |
+| `compute` | GEMM and attention kernels, single-GPU training, SD, pearlhash, Blender `single`/`per_gpu`, LLM inference with at least 32 requests per GPU or prompts of 2048+ tokens |
+| `memory` | Memory-copy kernel, LLM inference and serving below those thresholds |
+| `interconnect` | Multi-GPU training, tensor-parallel inference, Blender `all` (one frame split across GPUs) |
+
+A lower power limit is expected to slow `compute` workloads and leave `memory` and
+`interconnect` workloads largely unchanged. Use the sweep's first run (or the 100%
+run) as `--baseline`.
 
 Low-batch, decode-only LLM inference is left out on purpose: it is limited by
 memory bandwidth and does not respond to the power limit. Expect roughly 3-4

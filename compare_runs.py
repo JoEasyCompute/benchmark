@@ -266,6 +266,79 @@ def build_groups(runs: list[dict], allowed_suites: set[str] | None = None) -> di
     return groups
 
 
+BOTTLENECK_CLASSES = ("compute", "memory", "interconnect")
+BOTTLENECK_NOTES = {
+    "compute": "keeps the GPU's compute units saturated; a lower power limit should slow it",
+    "memory": "limited by memory bandwidth; a power limit should change little",
+    "interconnect": "limited by PCIe/inter-GPU traffic; measures the platform more than the GPU",
+}
+# Per-GPU batch or concurrency at which token generation stops being bandwidth-bound,
+# and prompt length from which prompt processing dominates.
+COMPUTE_BATCH = 32
+COMPUTE_PROMPT = 2048
+
+
+def _int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def bottleneck_class(suite: str, key: dict) -> str:
+    """Classify a workload group by what limits it, from its identity fields."""
+    if suite == "kernel_bench":
+        return "memory" if key.get("case") == "memory" else "compute"
+    if suite in ("llm_train", "llm_train_real"):
+        return "interconnect" if (_int(key.get("world_size")) or 1) > 1 else "compute"
+    if suite == "llm_infer":
+        if (_int(key.get("tensor_parallel")) or 1) > 1:
+            return "interconnect"
+        prompt = _int(key.get("prompt_len")) or _int(key.get("requested_prompt_len")) or 0
+        batch = _int(key.get("per_gpu_batch_size")) or _int(key.get("global_batch_size")) or 0
+        return "compute" if prompt >= COMPUTE_PROMPT or batch >= COMPUTE_BATCH else "memory"
+    if suite == "llm_serve":
+        return "compute" if (_int(key.get("concurrency")) or 0) >= COMPUTE_BATCH else "memory"
+    if suite == "blender" and key.get("mode") == "all":
+        # One frame split across GPUs: dominated by coordination for short scenes.
+        return "interconnect"
+    return "compute"
+
+
+def bottleneck_summary(payload: dict) -> list[dict]:
+    """Median performance change against the baseline run, per bottleneck class.
+
+    Uses each group's first metric. Performance change is positive when a run is
+    faster than the baseline, whichever direction the metric runs.
+    """
+    buckets = {}
+    for suite, suite_payload in payload["suites"].items():
+        for group in suite_payload["groups"]:
+            metrics = list(group["metrics"].items())
+            if not metrics:
+                continue
+            metric, metric_payload = metrics[0]
+            sign = -1.0 if metric_payload["lower_is_better"] else 1.0
+            for row in metric_payload["rows"]:
+                delta = row.get("delta_vs_baseline_pct")
+                if row["label"] == payload["baseline_label"] or delta is None:
+                    continue
+                buckets.setdefault((group["bottleneck"], row["label"]), []).append(sign * delta)
+    limits = {run["label"]: run.get("enforced_power_limit_w") for run in payload["runs"]}
+    order = {run["label"]: index for index, run in enumerate(payload["runs"])}
+    items = []
+    for (klass, label), changes in sorted(buckets.items(),
+                                          key=lambda item: (BOTTLENECK_CLASSES.index(item[0][0]),
+                                                            order.get(item[0][1], 0))):
+        ordered = sorted(changes)
+        middle = len(ordered) // 2
+        median = ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
+        items.append(dict(bottleneck=klass, run=label, power_limit_w=limits.get(label),
+                          groups=len(ordered), median_perf_change_pct=round(median, 3),
+                          min_perf_change_pct=round(ordered[0], 3), max_perf_change_pct=round(ordered[-1], 3)))
+    return items
+
+
 def metric_delta(metric: str, baseline, current):
     if not is_number(baseline) or not is_number(current) or baseline == 0:
         return None
@@ -822,6 +895,7 @@ def build_payload(runs: list[dict], baseline: str | None = None, allowed_suites:
             group_payload = {
                 "key": key_to_dict(key),
                 "key_text": format_key_summary(key),
+                "bottleneck": bottleneck_class(suite, key_to_dict(key)),
                 "run_count": len(entries),
                 "fully_comparable": len(entries) == len(runs),
                 "quality": quality,
@@ -893,6 +967,7 @@ def build_payload(runs: list[dict], baseline: str | None = None, allowed_suites:
                 efficiency=efficiency, efficiency_unit=unit,
                 status='measured' if is_number(joules) else 'unavailable/incomplete'))
     payload['power_summary'] = power_summary(runs, allowed_suites)
+    payload['bottleneck_summary'] = bottleneck_summary(payload)
     return payload
 
 
@@ -910,6 +985,7 @@ def power_summary(runs: list[dict], allowed_suites: set[str] | None = None) -> l
             if not any(is_number(row.get(field)) for field in POWER_FIELDS):
                 continue
             items.append(dict(run=run['label'], suite=row.get('suite'), workload=format_key_summary(row_key(row)),
+                              bottleneck=bottleneck_class(row.get('suite'), key_to_dict(row_key(row))),
                               gpu_count=row.get('gpu_count'),
                               mean_power_w=row.get('mean_power_w_mean'),
                               power_limit_w=row.get('power_limit_w_mean'),
@@ -1062,17 +1138,32 @@ def render_markdown(payload: dict) -> str:
                   'Power-bound means the driver reported the power-cap clock reason for most of the window '
                   'and the board drew at least 90% of the enforced limit. Workloads that are not power-bound '
                   'cannot show a power-limit effect.', '',
-                  '| Run | Suite | Workload | GPUs | Mean W | Limit W | Cap use | Power-cap time | SM MHz | Max °C | Power-bound |',
-                  '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |'])
+                  '| Run | Suite | Workload | Class | GPUs | Mean W | Limit W | Cap use | Power-cap time | SM MHz | Max °C | Power-bound |',
+                  '| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |'])
     pct = lambda value: 'n/a' if not is_number(value) else f"{value * 100:.0f}%"
     for item in payload.get('power_summary', []):
         bound = {True: 'yes', False: 'no'}.get(item['power_bound'], 'n/a')
-        lines.append(f"| {item['run']} | {item['suite']} | {item['workload']} | {format_value(item['gpu_count'])} | "
+        lines.append(f"| {item['run']} | {item['suite']} | {item['workload']} | {item['bottleneck']} | {format_value(item['gpu_count'])} | "
                      f"{format_value(item['mean_power_w'])} | {format_value(item['power_limit_w'])} | "
                      f"{pct(item['power_cap_utilization'])} | {pct(item['sw_power_cap_fraction'])} | "
                      f"{format_value(item['sm_clock_mhz'])} | {format_value(item['gpu_temp_c_max'])} | {bound} |")
     if not payload.get('power_summary'):
-        lines.append('| n/a | n/a | No power-limit telemetry in these runs | | | | | | | | |')
+        lines.append('| n/a | n/a | No power-limit telemetry in these runs | | | | | | | | | |')
+    lines.append('')
+
+    lines.extend(['## Performance by bottleneck class', '',
+                  f"Median performance change against `{payload['baseline_label']}` across comparable groups, "
+                  'using each group\'s first metric (positive = faster). '
+                  + ' '.join(f"`{klass}`: {note}." for klass, note in BOTTLENECK_NOTES.items()), ''])
+    if payload.get('bottleneck_summary'):
+        lines.extend(['| Class | Run | Power limit (W) | Groups | Median change | Range |',
+                      '| --- | --- | ---: | ---: | ---: | --- |'])
+        for item in payload['bottleneck_summary']:
+            lines.append(f"| {item['bottleneck']} | {item['run']} | {format_value(item['power_limit_w'])} | "
+                         f"{item['groups']} | {item['median_perf_change_pct']:+.1f}% | "
+                         f"{item['min_perf_change_pct']:+.1f}% to {item['max_perf_change_pct']:+.1f}% |")
+    else:
+        lines.append('No groups shared between the baseline and another run.')
     lines.append('')
 
     for suite, suite_payload in sorted(payload["suites"].items()):
@@ -1091,6 +1182,8 @@ def render_markdown(payload: dict) -> str:
             lines.append(f"### Group {index} ({group['quality']})")
             lines.append("")
             lines.append(f"Key: `{group['key_text']}`")
+            lines.append("")
+            lines.append(f"Bottleneck class: `{group.get('bottleneck', 'n/a')}`")
             lines.append("")
             lines.append(f"Runs present: {', '.join(group['runs_present'])}")
             lines.append("")
