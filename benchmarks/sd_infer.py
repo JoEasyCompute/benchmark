@@ -132,6 +132,8 @@ def run_worker(
     device_index: int,
     revision=None,
     measurement_window=None,
+    warmup_s: float = 0.0,
+    min_duration_s: float = 0.0,
 ):
     try:
         # child: ignore SIGINT; parent handles it
@@ -216,19 +218,26 @@ def run_worker(
         torch.cuda.synchronize(device)
         load_s = time.perf_counter() - t0
 
+        # Hold load until clocks and temperature settle before measuring.
+        warmup_deadline = time.perf_counter() + warmup_s
+        while time.perf_counter() < warmup_deadline:
+            pipe(prompt=prompt, negative_prompt=negative_prompt, height=height, width=width,
+                 num_inference_steps=steps, guidance_scale=guidance, num_images_per_prompt=batch_size,
+                 generator=torch.Generator(device=device).manual_seed(1234))
+        torch.cuda.synchronize(device)
+
         g = torch.Generator(device=device)
         if seed is not None:
             g.manual_seed(seed + device_index)
 
         times = []
-        total_images = iterations * batch_size
 
         synchronize = lambda: torch.cuda.synchronize(device)
         sampler = EnergySampler(detect_backend(), [device_index])
         sampler.start()
         started = (measurement_window.start(synchronize)
                    if measurement_window is not None else time.perf_counter())
-        for _ in range(iterations):
+        while len(times) < iterations or time.perf_counter() - started < min_duration_s:
             _, elapsed = timed_call(
                 lambda: pipe(
                     prompt=prompt, negative_prompt=negative_prompt,
@@ -239,6 +248,7 @@ def run_worker(
             times.append(elapsed)
         synchronize()
         measured_s = time.perf_counter() - started
+        total_images = len(times) * batch_size
         energy = sampler.stop(started_s=started, ended_s=started + measured_s)
         imgs_per_sec = total_images / measured_s if measured_s > 0 else 0.0
 
@@ -274,6 +284,9 @@ def run_worker(
                 "guidance_scale": guidance,
                 "load_seconds": round(load_s, 3),
                 "iters": iterations,
+                "measured_iterations": len(times),
+                "warmup_s": warmup_s,
+                "min_duration_s": min_duration_s,
                 "batch_size": batch_size,
                 "steps": steps,
                 "hw": f"{width}x{height}",
@@ -321,6 +334,8 @@ def aggregate_results(results, args, worker_count: int, mode: str, wall_time_s: 
         "gpu_backend": detect_backend(),
         "model": args.model,
         "iters": args.iterations,
+        "warmup_s": args.warmup_s,
+        "min_duration_s": args.min_duration_s,
         "per_gpu_batch_size": args.batch_size,
         "batch_size": args.batch_size * worker_count if mode == "replicated" else args.batch_size,
         "steps": args.steps,
@@ -358,6 +373,7 @@ def aggregate_results(results, args, worker_count: int, mode: str, wall_time_s: 
                     sum(float(r.get("mean_s_per_iter") or 0.0) for r in ok_results) / len(ok_results), 4
                 ),
                 "images_total": total_images,
+                "measured_iterations": sum(int(r.get("measured_iterations") or 0) for r in ok_results),
                 "time_s": round(timed_s, 4),
                 "images_per_sec": round(total_images / timed_s, 3) if timed_s > 0 else 0.0,
             }
@@ -401,7 +417,12 @@ def main():
     ap.add_argument("--steps", type=int, default=25)
     ap.add_argument("--cfg", "--guidance", dest="guidance", type=float, default=7.5)
     ap.add_argument("--bs", "--batch-size", dest="batch_size", type=int, default=1)
-    ap.add_argument("--it", "--iterations", dest="iterations", type=int, default=5)
+    ap.add_argument("--it", "--iterations", dest="iterations", type=int, default=5,
+                    help="minimum measured batches per GPU")
+    ap.add_argument("--warmup-s", type=float, default=0.0,
+                    help="seconds of untimed generation after load, to reach steady clocks")
+    ap.add_argument("--min-duration-s", type=float, default=0.0,
+                    help="keep measuring until this many seconds have elapsed")
     ap.add_argument("--seed", type=int, default=SEED)
     ap.add_argument("--scheduler", default="", help="euler, euler_a, ...")
     ap.add_argument("--bf16", action="store_true", help="prefer bfloat16 if available")
@@ -476,6 +497,8 @@ def main():
                 device_index=device_index,
                 revision=revision,
                 measurement_window=measurement_window,
+                warmup_s=args.warmup_s,
+                min_duration_s=args.min_duration_s,
             ),
             daemon=True,
         )

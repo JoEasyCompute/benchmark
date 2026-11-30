@@ -100,6 +100,12 @@ def run(args, row):
         for _ in range(args.warmup):
             operation()
         torch.cuda.synchronize()
+        # Sustain load until clocks and temperature settle (power-limit control).
+        import time
+        deadline = time.perf_counter() + args.warmup_s
+        while time.perf_counter() < deadline:
+            operation()
+            torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats(device)
         sampler = EnergySampler(backend, device_indices=[0])
         sampler.start()
@@ -127,6 +133,7 @@ def main(argv=None):
     parser.add_argument('--iterations', type=int, default=20)
     parser.add_argument('--min-duration-s', type=float, default=5.0)
     parser.add_argument('--warmup', type=int, default=3)
+    parser.add_argument('--warmup-s', type=float, default=0.0)
     parser.add_argument('--heads', type=int, default=8)
     parser.add_argument('--head-dim', type=int, default=64)
     parser.add_argument('--dtype', choices=('float32', 'float16', 'bfloat16'), default='float32')
@@ -140,6 +147,8 @@ def main(argv=None):
             raise ValueError('Sizes and iterations must be positive; warmup nonnegative')
         if not math.isfinite(args.min_duration_s) or not 0 <= args.min_duration_s <= 3600:
             raise ValueError('min_duration_s must be finite and between 0 and 3600')
+        if not math.isfinite(args.warmup_s) or not 0 <= args.warmup_s <= 3600:
+            raise ValueError('warmup_s must be finite and between 0 and 3600')
         run(args, row)
     except Exception as exc:
         row.update(status='failed', error_type=type(exc).__name__, error=str(exc))

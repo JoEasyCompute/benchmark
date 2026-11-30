@@ -72,6 +72,48 @@ def visible_device_env_var() -> str:
 def tokens_per_sec(num_tokens, elapsed):
     return num_tokens / elapsed if elapsed > 0 else 0.0
 
+
+def loop_plan(cfg):
+    """Return (warmup_steps, warmup_s, steps, duration_s) from llm_train config.
+
+    duration_s, when set, makes the measured loop time-based so every power
+    limit is measured at thermal and clock steady state; steps then only sets a
+    minimum.
+    """
+    warmup_steps = max(1, int(cfg.get("warmup_steps", 1)))
+    warmup_s = float(cfg.get("warmup_s", 0) or 0)
+    duration_s = cfg.get("duration_s")
+    duration_s = float(duration_s) if duration_s else None
+    steps = int(cfg.get("steps", 100)) if duration_s is None else max(1, int(cfg.get("min_steps", 1)))
+    return warmup_steps, warmup_s, steps, duration_s
+
+
+def keep_going(done, minimum, deadline, device, world_size):
+    """All ranks agree on continuing so DDP collectives never desynchronise.
+
+    Fixed-step loops (no deadline) need no agreement, so they add no per-step
+    collective and keep timing identical to earlier harness versions.
+    """
+    if deadline is None:
+        return done < minimum
+    local = done < minimum or time.perf_counter() < deadline
+    if world_size > 1:
+        flag = torch.tensor(int(local), device=device)
+        # Rank 0's clock decides; MAX keeps a rank that still owes minimum steps.
+        dist.broadcast(flag, src=0) if done >= minimum else dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        return bool(flag.item())
+    return local
+
+
+def endless(loader, sampler):
+    epoch = 0
+    while True:
+        if sampler is not None:
+            sampler.set_epoch(epoch)
+        for batch in loader:
+            yield batch
+        epoch += 1
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
@@ -112,23 +154,28 @@ def main():
 
     optim = torch.optim.AdamW(model.parameters(), lr=3e-4)
     loss_fn = nn.CrossEntropyLoss()
+    warmup_steps, warmup_s, min_steps, duration_s = loop_plan(cfg)
+    batches = endless(dl, sampler)
 
-    # Warmup
-    optim.zero_grad(set_to_none=True)
-    it = iter(dl)
-    x, y = next(it)
-    x = x.to(device, non_blocking=True)
-    y = y.to(device, non_blocking=True)
-    logits = model(x)
+    def train_step():
+        x, y = next(batches)
+        x = x.to(device, non_blocking=True)
+        y = y.to(device, non_blocking=True)
+        optim.zero_grad(set_to_none=True)
+        logits = model(x)
+        # ★ FIX 3: keep loss in float32 for numeric stability
+        loss = loss_fn(logits.float().view(-1, logits.size(-1)), y.view(-1))
+        loss.backward()
+        optim.step()
 
-    # ★ FIX 3: keep loss in float32 for numeric stability
-    loss = loss_fn(logits.float().view(-1, logits.size(-1)), y.view(-1))
-    loss.backward()
-    optim.step()
+    # Warmup: compile kernels, then hold load until clocks and temperature settle.
+    warmup_deadline = time.perf_counter() + warmup_s if warmup_s > 0 else None
+    done = 0
+    while keep_going(done, warmup_steps, warmup_deadline, device, world_size):
+        train_step()
+        done += 1
     torch.cuda.synchronize(device)
-    optim.zero_grad(set_to_none=True)
 
-    steps = cfg["steps"]
     tokens_per_step = cfg["batch_size"] * cfg["seq_len"]
     if world_size > 1:
         tokens_per_step *= world_size
@@ -143,24 +190,20 @@ def main():
     if world_size > 1:
         dist.barrier()
     start = time.perf_counter()
+    deadline = start + duration_s if duration_s else None
     n = 0
     try:
-        for i, (x, y) in enumerate(dl):
-            if i >= steps: break
-            x = x.to(device, non_blocking=True)
-            y = y.to(device, non_blocking=True)
-            optim.zero_grad(set_to_none=True)
-            logits = model(x)
-            loss = loss_fn(logits.float().view(-1, logits.size(-1)), y.view(-1))
-            loss.backward()
-            optim.step()
+        while keep_going(n, min_steps, deadline, device, world_size):
+            train_step()
             n += 1
         torch.cuda.synchronize(device)
         elapsed = time.perf_counter() - start
         if world_size > 1:
             dist.barrier()
     finally:
-        energy = energy_sampler.stop() if energy_sampler is not None else {}
+        energy = (energy_sampler.stop(started_s=start, ended_s=start + elapsed)
+                  if energy_sampler is not None and 'elapsed' in locals()
+                  else energy_sampler.stop() if energy_sampler is not None else {})
     if world_size > 1:
         elapsed_tensor = torch.tensor(elapsed, device=device, dtype=torch.float64)
         dist.all_reduce(elapsed_tensor, op=dist.ReduceOp.MAX)
@@ -178,7 +221,11 @@ def main():
         "dtype": cfg["dtype"],
         "seq_len": cfg["seq_len"],
         "batch_size": cfg["batch_size"],
-        "steps": steps,
+        "steps": None if duration_s else min_steps,
+        "warmup_steps": warmup_steps,
+        "warmup_s": warmup_s,
+        "duration_s": duration_s,
+        "measured_iterations": n,
         "world_size": world_size,
         "gpu_count": world_size,
         "gpu_backend": backend,

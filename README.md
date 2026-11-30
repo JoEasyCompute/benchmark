@@ -1027,10 +1027,88 @@ watt fields from `rocm-smi`. Blender matches PCI identities to telemetry devices
 
 There is no separate command or enable flag: run the workload and inspect its raw
 JSONL and the report's energy table. Missing/invalid samples or ambiguous devices
-produce null energy. Replicated-worker energy is combined only for disjoint
-devices with aligned timing windows. Reports require complete telemetry across
+produce null energy. Replicated workers share a start barrier but finish their last
+iteration at slightly different times; their energy is combined per GPU over each
+worker's own window, provided the devices are disjoint and the windows differ by
+no more than 10% of the shortest one. Reports require complete telemetry across
 repeats and do not select an energy winner. These measurements cover GPU boards,
 not wall-plug electricity for the whole system.
+
+Power is sampled every `measurement.power_interval_s` seconds (default 0.25,
+environment override `BENCHMARK_POWER_INTERVAL_S`). On NVIDIA each sample also
+records the enforced power limit, SM clock, temperature and clock-event
+(throttle) reasons, summarised per measured window:
+
+| Field | Meaning |
+| --- | --- |
+| `power_limit_w`, `power_limit_per_gpu_w` | Enforced board limit during the window (sum and per GPU) |
+| `power_cap_utilization` | `mean_power_w / power_limit_w` |
+| `sw_power_cap_fraction` | Share of GPU samples where the driver reported the power-cap (or power-brake) clock reason |
+| `thermal_throttle_fraction`, `hw_slowdown_fraction` | Share of samples with thermal or hardware slowdown reasons |
+| `sm_clock_mhz_mean`, `gpu_temp_c_max` | Mean SM clock and peak temperature |
+| `power_bound` | `true` when `sw_power_cap_fraction >= 0.5` and `power_cap_utilization >= 0.9` |
+
+A workload that is not power-bound cannot show a power-limit effect. Summaries
+report `power_bound_fraction` across repeats, and the comparison report has a
+"Power-limit telemetry" table. `meta.json` records every GPU's configured,
+enforced, default, minimum and maximum limit as `gpu_power_limits`, plus
+`enforced_power_limit_w` and the sweep label `power_limit_label`.
+
+### Power-limit sweeps
+
+[power_sweep.sh](power_sweep.sh) runs the benchmark once per board power limit:
+
+```bash
+tmux new -s sweep
+bash power_sweep.sh --limits 600,575,540,500,450        # all GPUs
+bash power_sweep.sh --limits 600,500,450 --gpus 0,1,2,3 --seed 42
+bash power_sweep.sh --limits 600,575,540,500,450 --dry-run   # show the order only
+```
+
+For each limit it runs `sudo nvidia-smi -pl`, checks that every selected GPU
+reports it as the enforced limit (skipping the step if not), idles for
+`--settle-s` seconds (default 120), then runs `run_all.sh` with
+`BENCHMARK_POWER_LIMIT_LABEL` set. Limits run in a seeded shuffled order and the
+first limit is repeated at the end (`<W>W-recheck`), so drift over a long sweep
+(room temperature, for example) shows up instead of being mistaken for a
+power-limit effect. Original limits are restored on exit. The plan and a manifest
+of run folders go to `$BENCHMARK_STORAGE_ROOT/results/power_sweep_<timestamp>_<host>/`.
+Passwordless sudo for `nvidia-smi` is required.
+
+The default config is [configs/power-sweep-8gpu.yaml](configs/power-sweep-8gpu.yaml).
+It keeps only workloads that load the GPUs hard enough to respond to a power
+limit, and measures each after a warm-up:
+
+| Suite | Setting |
+| --- | --- |
+| `kernel_bench` | bf16 8192 GEMM, 60 s warm-up, 120 s measured: the control; it must slow down at lower limits |
+| `llm_train` | ~600M-parameter model (2048 hidden, 16 layers, seq 1024, batch 8), 60 s warm-up, 180 s measured |
+| `llm_infer` | Qwen3-8B, 64 requests per GPU on all GPUs |
+| `llm_infer_matrix` | vLLM Qwen3-8B (TP1) and Qwen3-32B (TP4) at 64 and 256 concurrent requests, 512- and 4096-token prompts |
+| `sd_infer` | 512 and 1024, 4 images per GPU, 60 s warm-up, at least 120 s measured |
+| `blender` | Full resolution, one warm-up render, then repeated renders for at least 120 s, on one GPU and on every GPU independently |
+| `pearlhash` | 300 s warm-up, 600 s measured |
+
+Low-batch, decode-only LLM inference is left out on purpose: it is limited by
+memory bandwidth and does not respond to the power limit. Expect roughly 3-4
+hours per limit with `repeat: 2`; the first run's `runtime_estimate.json` gives
+the estimate for your host. Run `bash run_all.sh --config configs/power-sweep-8gpu.yaml --smoke`
+once before a sweep.
+
+The steady-state controls are available in any config:
+
+| Key | Effect |
+| --- | --- |
+| `measurement.warmup_s`, `measurement.duration_s` | LLM inference and inference-matrix warm-up and measured window (defaults 5 and 30) |
+| `llm_train.warmup_s`, `llm_train.duration_s` | Time-based warm-up and measured window; `steps` (or `min_steps`) becomes a minimum. All DDP ranks follow rank 0's clock |
+| `sd_infer.iterations`, `sd_infer.warmup_s`, `sd_infer.min_duration_s` | Minimum batches, warm-up and minimum measured time per GPU |
+| `kernel_bench.warmup_s` | Time-based warm-up after the warm-up iterations |
+| `llm_infer_matrix[].batch_sizes`, `prompt_lens`, `output_len` | Per-model overrides of the default `[1, 4]`, `[512]`, `128` |
+| `blender.modes` | Any of `single`, `all` (one frame split across GPUs), `per_gpu` (one independent Blender per GPU, sharing a start time after `sync_delay_s`, default 90 s) |
+| `blender.resolution_percentage`, `blender.samples` | Override the scene's render settings |
+| `blender.warmup_renders`, `blender.min_render_s` | Untimed renders first, then repeat renders until the minimum time. `time_s` and `render_time_s` stay per frame; `frames_per_min` and `measured_window_s` describe the window |
+
+Smoke mode removes these windows. Without them every suite behaves as before.
 
 ## Configuration
 

@@ -106,3 +106,74 @@ class VerifiedMappingTests(unittest.TestCase):
         from benchmarks.energy import hip_pci_devices
         with patch('benchmarks.energy.Path.read_text', return_value=''):
             self.assertIsNone(hip_pci_devices([0]))
+
+
+class ReplicatedAggregationTests(unittest.TestCase):
+    def row(self, device, start, end, energy, **extra):
+        return dict(energy_j=energy, power_sampler_available=True, energy_method='board_power_trapezoid_v1',
+                    power_device_ids=[device], power_started_s=start, power_ended_s=end, **extra)
+
+    def test_replicated_workers_with_small_end_skew_keep_energy(self):
+        result = aggregate_energy([self.row('0', 0, 10.0, 4000), self.row('1', 0, 10.5, 4200)])
+        self.assertEqual(result['energy_j'], 8200)
+        self.assertAlmostEqual(result['mean_power_w'], 800.0)
+        self.assertTrue(result['power_sampler_available'])
+        self.assertAlmostEqual(result['power_window_skew_s'], 0.5)
+
+    def test_unrelated_windows_are_rejected(self):
+        result = aggregate_energy([self.row('0', 0, 10, 4000), self.row('1', 5, 15, 4000)])
+        self.assertIsNone(result['energy_j'])
+
+    def test_telemetry_is_combined_across_workers(self):
+        telemetry = dict(power_limit_per_gpu_w=[450.0], sm_clock_mhz_mean=2400.0, gpu_temp_c_max=70.0,
+                         sw_power_cap_fraction=1.0, thermal_throttle_fraction=0.0,
+                         hw_slowdown_fraction=0.0, telemetry_sample_count=40)
+        result = aggregate_energy([self.row('0', 0, 10, 4400, **telemetry),
+                                   self.row('1', 0, 10, 4400, **dict(telemetry, gpu_temp_c_max=75.0))])
+        self.assertEqual(result['power_limit_w'], 900.0)
+        self.assertAlmostEqual(result['power_cap_utilization'], 880 / 900)
+        self.assertEqual(result['gpu_temp_c_max'], 75.0)
+        self.assertTrue(result['power_bound'])
+
+
+class TelemetryTests(unittest.TestCase):
+    def test_power_bound_requires_cap_reason_and_high_draw(self):
+        from benchmarks.energy import classify_power_bound
+        self.assertTrue(classify_power_bound(0.8, 0.97))
+        self.assertFalse(classify_power_bound(0.8, 0.6))
+        self.assertFalse(classify_power_bound(0.0, 0.97))
+        self.assertIsNone(classify_power_bound(None, 0.97))
+
+    def test_summary_uses_only_in_window_samples(self):
+        from benchmarks.energy import summarize_telemetry
+        gpu = lambda reasons, clock: [dict(sm_clock_mhz=clock, temp_c=60.0, reasons=reasons, limit_w=500.0)]
+        samples = [(0, gpu(0x1, 200)), (1, gpu(0x4, 2500)), (2, gpu(0x4, 2400)), (9, gpu(0x1, 200))]
+        result = summarize_telemetry(samples, 1, 2, 490.0)
+        self.assertEqual(result['telemetry_sample_count'], 2)
+        self.assertEqual(result['sw_power_cap_fraction'], 1.0)
+        self.assertEqual(result['sm_clock_mhz_mean'], 2450)
+        self.assertEqual(result['power_limit_w'], 500.0)
+        self.assertAlmostEqual(result['power_cap_utilization'], 0.98)
+        self.assertTrue(result['power_bound'])
+
+    def test_nvidia_smi_full_rows_are_parsed(self):
+        from benchmarks.energy import parse_nvidia_smi_rows
+        powers, telemetry = parse_nvidia_smi_rows('449.8, 2512, 61, 0x0000000000000004, 450.00\n'
+                                                  '120.0, 1800, 55, 0x0000000000000000, 450.00\n')
+        self.assertEqual(powers, [449.8, 120.0])
+        self.assertEqual(telemetry[0]['reasons'], 4)
+        self.assertEqual(telemetry[1]['limit_w'], 450.0)
+
+    def test_nvidia_smi_telemetry_is_recorded_per_sample(self):
+        sampler = EnergySampler('nvidia', interval_s=1)
+        sampler.device_ids = ['0']
+        with patch('benchmarks.energy.subprocess.check_output',
+                   return_value='449.0, 2500, 60, 0x4, 450.0\n'):
+            sampler._sample()
+        self.assertEqual(sampler.samples[0][1], 449.0)
+        self.assertEqual(sampler.telemetry[0][1][0]['limit_w'], 450.0)
+
+    def test_interval_can_be_tuned_from_environment(self):
+        from benchmarks.energy import default_interval
+        self.assertEqual(default_interval({'BENCHMARK_POWER_INTERVAL_S': '0.1'}), 0.1)
+        self.assertEqual(default_interval({'BENCHMARK_POWER_INTERVAL_S': 'bad'}), 0.25)

@@ -112,6 +112,9 @@ def write_probe_config(src_config: Path, dst_config: Path, probe_steps: int) -> 
     llm_train = cfg.get("llm_train") or {}
     llm_train["world_sizes"] = [2]
     llm_train["steps"] = int(probe_steps)
+    # Probes compare pairs quickly; the steady-state timing knobs do not apply.
+    for key in ("duration_s", "warmup_s", "min_steps"):
+        llm_train.pop(key, None)
     cfg["llm_train"] = llm_train
     dst_config.write_text(yaml.safe_dump(cfg, sort_keys=False))
 

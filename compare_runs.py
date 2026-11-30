@@ -798,6 +798,8 @@ def build_payload(runs: list[dict], baseline: str | None = None, allowed_suites:
                 "python": run["python"],
                 "transformers": run["software_versions"].get("transformers"),
                 "torch": run["software_versions"].get("torch"),
+                "enforced_power_limit_w": (run.get("meta") or {}).get("enforced_power_limit_w"),
+                "power_limit_label": (run.get("meta") or {}).get("power_limit_label"),
             }
         )
 
@@ -890,7 +892,33 @@ def build_payload(runs: list[dict], baseline: str | None = None, allowed_suites:
                 workload=format_key_summary(row_key(row)), energy_j_mean=joules,
                 efficiency=efficiency, efficiency_unit=unit,
                 status='measured' if is_number(joules) else 'unavailable/incomplete'))
+    payload['power_summary'] = power_summary(runs, allowed_suites)
     return payload
+
+
+POWER_FIELDS = ('mean_power_w_mean', 'power_limit_w_mean', 'power_cap_utilization_mean',
+                'sw_power_cap_fraction_mean', 'sm_clock_mhz_mean_mean', 'gpu_temp_c_max_max')
+
+
+def power_summary(runs: list[dict], allowed_suites: set[str] | None = None) -> list[dict]:
+    """Per-workload evidence of whether the power limit actually constrained it."""
+    items = []
+    for run in runs:
+        for row in run['summary_rows']:
+            if row.get('status') != 'ok' or (allowed_suites is not None and row.get('suite') not in allowed_suites):
+                continue
+            if not any(is_number(row.get(field)) for field in POWER_FIELDS):
+                continue
+            items.append(dict(run=run['label'], suite=row.get('suite'), workload=format_key_summary(row_key(row)),
+                              gpu_count=row.get('gpu_count'),
+                              mean_power_w=row.get('mean_power_w_mean'),
+                              power_limit_w=row.get('power_limit_w_mean'),
+                              power_cap_utilization=row.get('power_cap_utilization_mean'),
+                              sw_power_cap_fraction=row.get('sw_power_cap_fraction_mean'),
+                              sm_clock_mhz=row.get('sm_clock_mhz_mean_mean'),
+                              gpu_temp_c_max=row.get('gpu_temp_c_max_max'),
+                              power_bound=row.get('power_bound')))
+    return items
 
 
 def render_markdown(payload: dict) -> str:
@@ -988,12 +1016,13 @@ def render_markdown(payload: dict) -> str:
     lines.append("")
     lines.append("## Run Overview")
     lines.append("")
-    lines.append("| Label | Backend | GPU | Max GPU Count | Torch | Transformers |")
-    lines.append("| --- | --- | --- | ---: | --- | --- |")
+    lines.append("| Label | Backend | GPU | Max GPU Count | Power Limit (W) | Torch | Transformers |")
+    lines.append("| --- | --- | --- | ---: | ---: | --- | --- |")
     for run in payload["runs"]:
         lines.append(
             f"| {run['label']} | {run['gpu_backend']} | {run['gpu_name']} | "
-            f"{format_value(run['max_gpu_count'])} | {format_value(run['torch'])} | {format_value(run['transformers'])} |"
+            f"{format_value(run['max_gpu_count'])} | {format_value(run.get('enforced_power_limit_w'))} | "
+            f"{format_value(run['torch'])} | {format_value(run['transformers'])} |"
         )
     lines.append("")
     lines.append("## Single-GPU View")
@@ -1027,6 +1056,23 @@ def render_markdown(payload: dict) -> str:
     for item in payload.get('energy_summary', []):
         efficiency = 'n/a' if item['efficiency'] is None else f"{format_value(item['efficiency'])} {item['efficiency_unit']}"
         lines.append(f"| {item['run']} | {item['suite']} | {item['workload']} | {format_value(item['energy_j_mean'])} | {efficiency} | {item['status']} |")
+    lines.append('')
+
+    lines.extend(['## Power-limit telemetry', '',
+                  'Power-bound means the driver reported the power-cap clock reason for most of the window '
+                  'and the board drew at least 90% of the enforced limit. Workloads that are not power-bound '
+                  'cannot show a power-limit effect.', '',
+                  '| Run | Suite | Workload | GPUs | Mean W | Limit W | Cap use | Power-cap time | SM MHz | Max °C | Power-bound |',
+                  '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |'])
+    pct = lambda value: 'n/a' if not is_number(value) else f"{value * 100:.0f}%"
+    for item in payload.get('power_summary', []):
+        bound = {True: 'yes', False: 'no'}.get(item['power_bound'], 'n/a')
+        lines.append(f"| {item['run']} | {item['suite']} | {item['workload']} | {format_value(item['gpu_count'])} | "
+                     f"{format_value(item['mean_power_w'])} | {format_value(item['power_limit_w'])} | "
+                     f"{pct(item['power_cap_utilization'])} | {pct(item['sw_power_cap_fraction'])} | "
+                     f"{format_value(item['sm_clock_mhz'])} | {format_value(item['gpu_temp_c_max'])} | {bound} |")
+    if not payload.get('power_summary'):
+        lines.append('| n/a | n/a | No power-limit telemetry in these runs | | | | | | | | |')
     lines.append('')
 
     for suite, suite_payload in sorted(payload["suites"].items()):

@@ -435,14 +435,15 @@ if [[ "$BLENDER_ENABLED" == "1" ]]; then
     exit 1
   fi
 fi
-LLM_INFER_WARMUP_S=5
-LLM_INFER_DURATION_S=30
-SD_ITERATIONS=5
-if [[ "$SMOKE_MODE" == "1" ]]; then
-  LLM_INFER_WARMUP_S=1
-  LLM_INFER_DURATION_S=2
-  SD_ITERATIONS=1
-fi
+# Steady-state measurement windows (config `measurement`); smoke mode shrinks them
+# in the effective config. Defaults match the historical 5 s / 30 s windows.
+LLM_INFER_WARMUP_S="$(python3 "$CONFIG_UTILS" get --config "$RUN_CONFIG_PATH" --path measurement.warmup_s --default '5' --format text)"
+LLM_INFER_DURATION_S="$(python3 "$CONFIG_UTILS" get --config "$RUN_CONFIG_PATH" --path measurement.duration_s --default '30' --format text)"
+POWER_INTERVAL_S="$(python3 "$CONFIG_UTILS" get --config "$RUN_CONFIG_PATH" --path measurement.power_interval_s --default '0.25' --format text)"
+export BENCHMARK_POWER_INTERVAL_S="$POWER_INTERVAL_S"
+SD_ITERATIONS="$(python3 "$CONFIG_UTILS" get --config "$RUN_CONFIG_PATH" --path sd_infer.iterations --default '5' --format text)"
+SD_WARMUP_S="$(python3 "$CONFIG_UTILS" get --config "$RUN_CONFIG_PATH" --path sd_infer.warmup_s --default '0' --format text)"
+SD_MIN_DURATION_S="$(python3 "$CONFIG_UTILS" get --config "$RUN_CONFIG_PATH" --path sd_infer.min_duration_s --default '0' --format text)"
 
 python3 "$BASE_DIR/estimate_runtime.py" --config "$RUN_CONFIG_PATH" --json-out "$RUN_DIR/runtime_estimate.json"
 python3 "$BASE_DIR/check_system_requirements.py" --config "$RUN_CONFIG_PATH" --json-out "$RUN_DIR/system_requirements.json"
@@ -489,6 +490,28 @@ try:
         gpu = subprocess.check_output([gpu_tool, "--query-gpu=index,name,driver_version,pstate,temperature.gpu,power.draw", "--format=csv,noheader"], text=True, stderr=subprocess.DEVNULL, env=env).strip()
 except Exception:
     gpu = ""
+# Record the configured board power limit so power-limit sweeps are self-describing.
+power_limits = []
+if backend == "nvidia":
+    fields = ["index", "uuid", "power.limit", "enforced.power.limit", "power.default_limit",
+              "power.min_limit", "power.max_limit", "clocks.max.sm"]
+    try:
+        raw = subprocess.check_output([gpu_tool, "--query-gpu=" + ",".join(fields), "--format=csv,noheader,nounits"],
+                                      text=True, stderr=subprocess.DEVNULL, env=env)
+        for line in raw.splitlines():
+            values = [v.strip() for v in line.split(",")]
+            if len(values) != len(fields):
+                continue
+            entry = {}
+            for name, value in zip(fields, values):
+                try:
+                    entry[name] = float(value) if name not in ("index", "uuid") else value
+                except ValueError:
+                    entry[name] = None
+            power_limits.append(entry)
+    except Exception:
+        power_limits = []
+enforced = sorted({e.get("enforced.power.limit") for e in power_limits if e.get("enforced.power.limit") is not None})
 cpu = cmd("lscpu")
 mem = cmd("free -h")
 osrel = cmd("cat /etc/os-release")
@@ -508,6 +531,9 @@ data = {
     "visible_device_env": visible_env_var,
     "visible_devices": os.environ.get(visible_env_var),
     "gpu_smi": gpu,
+    "gpu_power_limits": power_limits,
+    "enforced_power_limit_w": enforced[0] if len(enforced) == 1 else (enforced or None),
+    "power_limit_label": os.environ.get("BENCHMARK_POWER_LIMIT_LABEL") or None,
     "gpu_topology": gpu_topology or None,
     "cpu_lscpu": cpu,
     "mem_free": mem,
@@ -769,6 +795,7 @@ for rep in $(seq 1 "$REPEAT_COUNT"); do
       run_and_log_allow_fail "sd_infer_${sz}_r${rep}" python3 "$BENCH_DIR/sd_infer.py" \
         --model "$SD_MODEL" --revision "$SD_REVISION" --width "$sz" --height "$sz" \
         --steps "$SD_STEPS" --batch-size "$SD_BS" --iterations "$SD_ITERATIONS" \
+        --warmup-s "$SD_WARMUP_S" --min-duration-s "$SD_MIN_DURATION_S" \
         --metrics-path "$RUN_DIR/results/metrics.jsonl" \
         --repeat-index "$rep" --repeat-count "$REPEAT_COUNT" \
         --multi-gpu-mode "$SD_MULTI_GPU_MODE" \
@@ -777,6 +804,7 @@ for rep in $(seq 1 "$REPEAT_COUNT"); do
       run_and_log_allow_fail "sd_infer_${sz}_r${rep}" python3 "$BENCH_DIR/sd_infer.py" \
         --model "$SD_MODEL" --revision "$SD_REVISION" --width "$sz" --height "$sz" \
         --steps "$SD_STEPS" --batch-size "$SD_BS" --iterations "$SD_ITERATIONS" \
+        --warmup-s "$SD_WARMUP_S" --min-duration-s "$SD_MIN_DURATION_S" \
         --metrics-path "$RUN_DIR/results/metrics.jsonl" \
         --repeat-index "$rep" --repeat-count "$REPEAT_COUNT" \
         --multi-gpu-mode "$SD_MULTI_GPU_MODE"
@@ -794,6 +822,14 @@ if [[ "$BLENDER_ENABLED" == "1" ]]; then
   export BENCHMARK_PROFILE="$(python3 "$CONFIG_UTILS" get --config "$RUN_CONFIG_PATH" --path benchmark_profile --default '"general"' --format text)"
   export RESULTS_DIR="$RUN_DIR/results"
   export METRICS_JSONL="$RUN_DIR/results/metrics.jsonl"
+  # Optional sustained-render controls; unset keys keep single-render behaviour.
+  BLENDER_MODES="$(python3 "$CONFIG_UTILS" get --config "$RUN_CONFIG_PATH" --path blender.modes --default 'null' --format json)"
+  if [[ "$BLENDER_MODES" != "null" ]]; then export BLENDER_MODES; else unset BLENDER_MODES; fi
+  for blender_key in resolution_percentage samples warmup_renders min_render_s sync_delay_s; do
+    blender_value="$(python3 "$CONFIG_UTILS" get --config "$RUN_CONFIG_PATH" --path "blender.$blender_key" --default 'null' --format text)"
+    blender_env="BLENDER_${blender_key^^}"
+    if [[ -n "$blender_value" ]]; then export "$blender_env=$blender_value"; else unset "$blender_env"; fi
+  done
   for rep in $(seq 1 "$REPEAT_COUNT"); do
     start_line="$(jsonl_line_count "$RUN_DIR/results/metrics.jsonl")"
     export RESULTS_JSON="$RUN_DIR/results/blender_bench_${BLENDER_GPU_BACKEND,,}_r${rep}.json"

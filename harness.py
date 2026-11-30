@@ -51,6 +51,17 @@ SUMMARY_METRIC_KEYS = {
     "batch_latency_per_item_proxy_ms_mean",
     "batch_latency_per_item_proxy_ms_p50",
     "batch_latency_per_item_proxy_ms_p95",
+    # Power-limit telemetry (see benchmarks/energy.py).
+    "power_limit_w", "power_cap_utilization", "sm_clock_mhz_mean", "gpu_temp_c_max",
+    "sw_power_cap_fraction", "thermal_throttle_fraction", "hw_slowdown_fraction",
+    "telemetry_sample_count", "power_window_skew_s",
+    # Sustained Blender rendering.
+    "frames_per_min", "frames_rendered", "warmup_render_s", "late_start_s", "measured_window_s",
+}
+# Varying per repeat; summarised separately so they never split a workload group.
+PER_REPEAT_KEYS = {
+    "repeat_index", "repeat_count", "power_sampler_available", "power_unavailable_reason",
+    "per_gpu_hashrate_hs", "vram_peak_mib_by_gpu", "power_bound", "power_limit_per_gpu_w",
 }
 SUMMARY_METRIC_KEYS.update(
     f'{prefix}_{stat}' for prefix in ('latency_ms', 'ttft_ms', 'stream_chunk_gap_ms',
@@ -81,9 +92,7 @@ def summarize_rows(rows):
             sorted(
                 (k, json.dumps(v, sort_keys=True))
                 for k, v in row.items()
-                if k not in SUMMARY_METRIC_KEYS and k not in {
-                    "repeat_index", "repeat_count", "power_sampler_available", "power_unavailable_reason",
-                    "per_gpu_hashrate_hs", "vram_peak_mib_by_gpu"}
+                if k not in SUMMARY_METRIC_KEYS and k not in PER_REPEAT_KEYS
             )
         )
         groups.setdefault(group_key, []).append(row)
@@ -97,6 +106,13 @@ def summarize_rows(rows):
         summary["summary_count"] = len(group_rows)
         if any('power_sampler_available' in row for row in group_rows):
             summary['power_sampler_available'] = all(row.get('power_sampler_available', False) for row in group_rows)
+        bound = [row["power_bound"] for row in group_rows if isinstance(row.get("power_bound"), bool)]
+        if bound:
+            summary["power_bound_fraction"] = round(sum(bound) / len(bound), 6)
+            summary["power_bound"] = sum(bound) * 2 > len(bound)
+        limits = [row["power_limit_per_gpu_w"] for row in group_rows if row.get("power_limit_per_gpu_w")]
+        if limits:
+            summary["power_limit_per_gpu_w"] = limits[-1]
         if repeat_values:
             summary["repeat_indices"] = ",".join(map(str, repeat_values))
 

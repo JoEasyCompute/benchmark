@@ -56,6 +56,8 @@ def write_effective_config(src_path, dst_path, smoke_mode, baseline=False,
         llm_train["steps"] = min(int(llm_train.get("steps", 1) or 1), 2)
         llm_train["batch_size"] = min(int(llm_train.get("batch_size", 1) or 1), 1)
         llm_train["seq_len"] = min(int(llm_train.get("seq_len", 128) or 128), 128)
+        for key in ("duration_s", "warmup_s", "min_steps", "warmup_steps"):
+            llm_train.pop(key, None)
         cfg["llm_train"] = llm_train
 
         llm_train_real = cfg.get("llm_train_real") or {}
@@ -79,12 +81,26 @@ def write_effective_config(src_path, dst_path, smoke_mode, baseline=False,
         sd_infer["sizes"] = [int(sizes[0])]
         sd_infer["steps"] = min(int(sd_infer.get("steps", 4) or 4), 4)
         sd_infer["per_gpu_batch"] = 1
+        sd_infer["iterations"] = 1
+        sd_infer["warmup_s"] = 0
+        sd_infer["min_duration_s"] = 0
         cfg["sd_infer"] = sd_infer
+
+        measurement = cfg.get("measurement") or {}
+        measurement["warmup_s"] = min(int(measurement.get("warmup_s", 1) or 0), 1)
+        measurement["duration_s"] = min(int(measurement.get("duration_s", 2) or 2), 2)
+        cfg["measurement"] = measurement
 
         blender = cfg.get("blender") or {}
         scenes = blender.get("scenes") or []
         if scenes:
             blender["scenes"] = [scenes[0]]
+        if blender.get("modes"):
+            blender["modes"] = blender["modes"][:1]
+        blender["warmup_renders"] = 0
+        blender["min_render_s"] = 0
+        if "sync_delay_s" in blender:
+            blender["sync_delay_s"] = min(float(blender["sync_delay_s"]), 30)
         cfg["blender"] = blender
 
         smoke_optional_suites(cfg)

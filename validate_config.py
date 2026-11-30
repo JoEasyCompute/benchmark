@@ -18,6 +18,20 @@ def is_nonneg_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def is_nonneg_number(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and value == value and value not in (float("inf"),) and value >= 0)
+
+
+def check_seconds(label, data, keys, errors, positive=False):
+    for key in keys:
+        if key in data and data[key] is not None:
+            value = data[key]
+            if not is_nonneg_number(value) or value > 7200 or (positive and value <= 0):
+                bound = "positive" if positive else "non-negative"
+                errors.append(f"{label}.{key} must be a {bound} number of seconds up to 7200")
+
+
 def expect_keys(section_name, data, allowed, errors):
     unknown = sorted(set(data) - set(allowed))
     for key in unknown:
@@ -38,7 +52,7 @@ def main():
     expect_keys(
         "root",
         cfg,
-        {"gpu_backend", "gpu_include", "repeat", "results_dir", "preflight", "llm_train", "llm_train_real", "llm_infer", "llm_infer_matrix", "sd_infer", "blender", "vision_infer", "kernel_bench", "llm_serve", "pearlhash", "smoke_mode", "benchmark_profile"},
+        {"gpu_backend", "gpu_include", "repeat", "results_dir", "preflight", "llm_train", "llm_train_real", "llm_infer", "llm_infer_matrix", "sd_infer", "blender", "vision_infer", "kernel_bench", "llm_serve", "pearlhash", "smoke_mode", "benchmark_profile", "measurement"},
         errors,
     )
     if cfg.get("gpu_backend", "auto") not in {"auto", "nvidia", "amd"}:
@@ -59,6 +73,19 @@ def main():
     if "smoke_mode" in cfg and not isinstance(cfg["smoke_mode"], bool):
         errors.append("smoke_mode must be true or false")
 
+    measurement = cfg.get("measurement", {})
+    if measurement is not None:
+        if not isinstance(measurement, dict):
+            errors.append("measurement must be a mapping if provided")
+        else:
+            expect_keys("measurement", measurement, {"warmup_s", "duration_s", "power_interval_s"}, errors)
+            for key in ("warmup_s", "duration_s"):
+                if key in measurement and not (is_nonneg_int(measurement[key]) and measurement[key] <= 7200):
+                    errors.append(f"measurement.{key} must be an integer number of seconds up to 7200")
+            if measurement.get("duration_s") == 0:
+                errors.append("measurement.duration_s must be positive")
+            check_seconds("measurement", measurement, ("power_interval_s",), errors, positive=True)
+
     preflight = cfg.get("preflight", {})
     if preflight is not None:
         if not isinstance(preflight, dict):
@@ -77,9 +104,15 @@ def main():
         expect_keys(
             "llm_train",
             llm_train,
-            {"enabled", "dtype", "world_sizes", "include_all_gpus", "hidden_size", "n_layers", "n_heads", "seq_len", "batch_size", "steps", "pair_selection"},
+            {"enabled", "dtype", "world_sizes", "include_all_gpus", "hidden_size", "n_layers", "n_heads", "seq_len", "batch_size", "steps", "pair_selection",
+             "warmup_steps", "warmup_s", "duration_s", "min_steps"},
             errors,
         )
+        check_seconds("llm_train", llm_train, ("warmup_s",), errors)
+        check_seconds("llm_train", llm_train, ("duration_s",), errors, positive=True)
+        for key in ("warmup_steps", "min_steps"):
+            if key in llm_train and not is_pos_int(llm_train[key]):
+                errors.append(f"llm_train.{key} must be a positive integer")
         if llm_train.get("dtype") not in {"bf16", "fp16", "fp32"}:
             errors.append("llm_train.dtype must be one of bf16, fp16, fp32")
         world_sizes = llm_train.get("world_sizes", [1])
@@ -189,7 +222,10 @@ def main():
             if not isinstance(entry, dict):
                 errors.append(f"{label} must be a mapping")
                 continue
-            expect_keys(label, entry, {"model", "revision", "image_sizes", "tensor_parallel_sizes"}, errors)
+            expect_keys(label, entry, {"model", "revision", "image_sizes", "tensor_parallel_sizes",
+                                       "batch_sizes", "prompt_lens", "output_len"}, errors)
+            if "output_len" in entry and not is_pos_int(entry["output_len"]):
+                errors.append(f"{label}.output_len must be a positive integer")
             model = entry.get("model")
             if not isinstance(model, str) or not model.strip() or model in seen:
                 errors.append(f"{label}.model must be a unique non-empty model ID")
@@ -199,7 +235,7 @@ def main():
                 errors.append(f"{label}.revision must be a non-empty string")
             if "image_sizes" in entry and "tensor_parallel_sizes" in entry:
                 errors.append(f"{label} cannot combine image_sizes and tensor_parallel_sizes")
-            for key in ("image_sizes", "tensor_parallel_sizes"):
+            for key in ("image_sizes", "tensor_parallel_sizes", "batch_sizes", "prompt_lens"):
                 if key in entry:
                     values = entry[key]
                     if not isinstance(values, list) or not values or any(not is_pos_int(v) for v in values):
@@ -214,9 +250,13 @@ def main():
         expect_keys(
             "sd_infer",
             sd_infer,
-            {"enabled", "model", "revision", "steps", "sizes", "per_gpu_batch", "multi_gpu_mode", "emit_worker_rows"},
+            {"enabled", "model", "revision", "steps", "sizes", "per_gpu_batch", "multi_gpu_mode", "emit_worker_rows",
+             "iterations", "warmup_s", "min_duration_s"},
             errors,
         )
+        if "iterations" in sd_infer and not is_pos_int(sd_infer["iterations"]):
+            errors.append("sd_infer.iterations must be a positive integer")
+        check_seconds("sd_infer", sd_infer, ("warmup_s", "min_duration_s"), errors)
         if not isinstance(sd_infer.get("model"), str) or not sd_infer["model"].strip():
             errors.append("sd_infer.model must be a non-empty string")
         if not is_pos_int(sd_infer.get("steps")):
@@ -244,7 +284,22 @@ def main():
     if not isinstance(blender, dict):
         errors.append("blender must be a mapping if provided")
     else:
-        expect_keys("blender", blender, {"enabled", "backend", "scenes", "require_installed"}, errors)
+        expect_keys("blender", blender, {"enabled", "backend", "scenes", "require_installed", "modes",
+                                         "resolution_percentage", "samples", "warmup_renders",
+                                         "min_render_s", "sync_delay_s"}, errors)
+        modes = blender.get("modes")
+        if modes is not None and (not isinstance(modes, list) or not modes
+                                  or any(m not in ("single", "all", "per_gpu") for m in modes)
+                                  or len(set(modes)) != len(modes)):
+            errors.append("blender.modes must be a non-empty list of unique values from single, all, per_gpu")
+        percentage = blender.get("resolution_percentage")
+        if percentage is not None and not (is_pos_int(percentage) and percentage <= 400):
+            errors.append("blender.resolution_percentage must be an integer between 1 and 400")
+        if blender.get("samples") is not None and not is_pos_int(blender["samples"]):
+            errors.append("blender.samples must be a positive integer")
+        if "warmup_renders" in blender and not is_nonneg_int(blender["warmup_renders"]):
+            errors.append("blender.warmup_renders must be a non-negative integer")
+        check_seconds("blender", blender, ("min_render_s", "sync_delay_s"), errors)
         if "enabled" in blender and not isinstance(blender["enabled"], bool):
             errors.append("blender.enabled must be true or false")
         if "require_installed" in blender and not isinstance(blender["require_installed"], bool):

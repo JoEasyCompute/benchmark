@@ -1,0 +1,132 @@
+# Power-limit sweep profile for 8-GPU NVIDIA hosts (e.g. 8x RTX 5090).
+#
+# Use with power_sweep.sh, which sets each board power limit, verifies it and
+# runs this config once per limit. Every workload here is chosen and sized to
+# load the GPUs hard enough that a power limit can change the result, and is
+# measured after a warm-up so clocks and temperature have settled:
+#   - kernel_bench gemm is the control: it must slow down at lower limits,
+#     otherwise the limit was not applied.
+#   - decode-only, low-batch LLM inference is deliberately left out: it is
+#     memory-bandwidth bound, draws ~270 W on a 5090 and does not respond to
+#     the limit (see the 2026-11 7v13069-vast-02z sweep).
+#
+# Expect roughly 3-4 hours per power limit with repeat: 2; check
+# runtime_estimate.json in the first run folder.
+gpu_backend: nvidia
+gpu_include: []
+repeat: 2
+results_dir: results
+
+measurement:
+  warmup_s: 60          # LLM inference warm-up before the measured window
+  duration_s: 120       # LLM inference measured window
+  power_interval_s: 0.25
+
+preflight:
+  machine_state_strict: false
+  blender_strict: false
+
+# ~600M-parameter transformer: compute-bound per step, unlike the 1024x12
+# model in config.yaml, which mostly measured gradient sync over PCIe.
+llm_train:
+  enabled: true
+  dtype: bf16
+  world_sizes: [1, 2, 4]
+  include_all_gpus: true
+  hidden_size: 2048
+  n_layers: 16
+  n_heads: 16
+  seq_len: 1024
+  batch_size: 8
+  steps: 100            # minimum measured steps when duration_s is set
+  warmup_steps: 5
+  warmup_s: 60
+  duration_s: 180
+  pair_selection:
+    enabled: true
+    strategy: topology  # avoid ~28 timed probes per power limit
+    probe_steps: 10
+    candidate_limit: 0
+
+llm_train_real:
+  enabled: false
+
+# High per-GPU batch (64 per GPU, 512 across 8): the transformers case that
+# responded to the limit in the November sweep.
+llm_infer:
+  enabled: true
+  backend: transformers
+  model: Qwen/Qwen3-8B
+  dtype: float16
+  prompt_len: 512
+  output_len: 128
+  batch_sizes: [64]
+  tensor_parallel_sizes: [1]
+  multi_gpu_mode: replicated
+
+# vLLM throughput at high concurrency. The 4096-token prompts make prompt
+# processing (compute-bound) a large share of the work; 512-token prompts are
+# decode-heavy for comparison.
+llm_infer_matrix:
+  - model: Qwen/Qwen3-8B
+    tensor_parallel_sizes: [1]
+    batch_sizes: [64, 256]
+    prompt_lens: [512, 4096]
+    output_len: 128
+  - model: Qwen/Qwen3-32B
+    revision: "9216db5"
+    tensor_parallel_sizes: [4]
+    batch_sizes: [64, 256]
+    prompt_lens: [512, 4096]
+    output_len: 128
+
+sd_infer:
+  enabled: true
+  model: "stable-diffusion-v1-5/stable-diffusion-v1-5"
+  steps: 20
+  sizes: [512, 1024]
+  per_gpu_batch: 4
+  multi_gpu_mode: replicated
+  emit_worker_rows: false
+  iterations: 5
+  warmup_s: 60
+  min_duration_s: 120
+
+vision_infer:
+  enabled: false
+
+# Control workload: large bf16 matrix multiplies on one GPU.
+kernel_bench:
+  enabled: true
+  cases: [gemm]
+  size: 8192
+  dtype: bfloat16
+  iterations: 20
+  warmup: 3
+  warmup_s: 60
+  min_duration_s: 120
+
+llm_serve:
+  enabled: false
+
+pearlhash:
+  enabled: true
+  pool: "prl.kryptex.network:8048"
+  warmup: 300
+  duration: 600
+  interval: 10
+  startup_timeout: 120
+
+# Sustained rendering: full resolution, one warm-up render, then repeated
+# renders for at least 120 s. per_gpu runs one independent Blender per card,
+# all starting together, which matches how render farms load these hosts.
+blender:
+  enabled: true
+  require_installed: false
+  backend: auto
+  scenes: [BMW27.blend, classroom.blend, junkshop.blend]
+  modes: [single, per_gpu]
+  resolution_percentage: 100
+  warmup_renders: 1
+  min_render_s: 120
+  sync_delay_s: 90

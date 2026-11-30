@@ -24,30 +24,35 @@ def inference_cases(cfg, gpu_count):
     baseline = cfg.get('benchmark_profile') == 'single_gpu_baseline'
     cases = []
     for entry in cfg.get('llm_infer_matrix', []):
-        common = dict(model=entry['model'], revision=entry.get('revision', 'main'),
-                      prompt_len=64 if smoke else 512, output_len=32 if smoke else 128,
-                      batch_sizes=[1] if smoke else [1, 4])
-        if 'tensor_parallel_sizes' in entry:
-            sizes = entry['tensor_parallel_sizes']
-            if baseline:
-                sizes = [size for size in sizes if size == 1]
-            elif smoke:
-                sizes = [size for size in sizes if size <= gpu_count] or sizes
-            for size in sizes[:1] if smoke else sizes:
-                cases.append(dict(common, backend='vllm', dtype='bfloat16',
-                                  multi_gpu_mode='single' if size == 1 else 'tensor_parallel',
-                                  tensor_parallel_sizes=[size],
-                                  vllm_version=VLLM_VERSION, max_model_len=1024,
-                                  enable_prefix_caching=False, sample_vram=True))
-        else:
-            modes = ['single', 'replicated'] if gpu_count > 1 and not (smoke or baseline) else ['single']
-            for image_size in entry.get('image_sizes', [0])[:1 if smoke else None]:
-                for mode in modes:
-                    case = dict(common, backend='transformers', dtype='float16',
-                                tensor_parallel_sizes=[1], multi_gpu_mode=mode)
-                    if image_size:
-                        case['image_size'] = image_size
-                    cases.append(case)
+        # Optional per-model overrides; defaults keep the standard decode-heavy cases.
+        prompt_lens = [64] if smoke else entry.get('prompt_lens', [512])
+        output_len = 32 if smoke else entry.get('output_len', 128)
+        batch_sizes = [1] if smoke else entry.get('batch_sizes', [1, 4])
+        for prompt_len in prompt_lens:
+            common = dict(model=entry['model'], revision=entry.get('revision', 'main'),
+                          prompt_len=prompt_len, output_len=output_len, batch_sizes=batch_sizes)
+            if 'tensor_parallel_sizes' in entry:
+                sizes = entry['tensor_parallel_sizes']
+                if baseline:
+                    sizes = [size for size in sizes if size == 1]
+                elif smoke:
+                    sizes = [size for size in sizes if size <= gpu_count] or sizes
+                for size in sizes[:1] if smoke else sizes:
+                    cases.append(dict(common, backend='vllm', dtype='bfloat16',
+                                      multi_gpu_mode='single' if size == 1 else 'tensor_parallel',
+                                      tensor_parallel_sizes=[size],
+                                      vllm_version=VLLM_VERSION,
+                                      max_model_len=max(1024, prompt_len + output_len),
+                                      enable_prefix_caching=False, sample_vram=True))
+            else:
+                modes = ['single', 'replicated'] if gpu_count > 1 and not (smoke or baseline) else ['single']
+                for image_size in entry.get('image_sizes', [0])[:1 if smoke else None]:
+                    for mode in modes:
+                        case = dict(common, backend='transformers', dtype='float16',
+                                    tensor_parallel_sizes=[1], multi_gpu_mode=mode)
+                        if image_size:
+                            case['image_size'] = image_size
+                        cases.append(case)
     return cases
 
 

@@ -8,6 +8,7 @@ needed. Run commands from the repository root.
 | [auto.yaml](auto.yaml) | Detect one responding vendor automatically | All suite families enabled |
 | [nvidia.yaml](nvidia.yaml) | Require NVIDIA | Same workloads as auto/AMD |
 | [amd.yaml](amd.yaml) | Require AMD | Same workloads as auto/NVIDIA |
+| [power-sweep-8gpu.yaml](power-sweep-8gpu.yaml) | Require NVIDIA | Power-sensitive workloads at steady state, for [power_sweep.sh](../power_sweep.sh) |
 
 The three files differ only in `gpu_backend`. They use the same model, precision,
 batch and shape settings so the examples do not silently benchmark different work

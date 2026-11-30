@@ -12,7 +12,7 @@ OPTIONAL_DEFAULTS = {
                      'modes': ['throughput'], 'iterations': 50, 'warmup': 5, 'min_duration_s': 5.0},
     'kernel_bench': {'enabled': False, 'cases': ['gemm', 'attention', 'memory'],
                      'size': 2048, 'dtype': 'float32', 'iterations': 20, 'warmup': 3,
-                     'heads': 8, 'head_dim': 64, 'min_duration_s': 5.0},
+                     'heads': 8, 'head_dim': 64, 'min_duration_s': 5.0, 'warmup_s': 0.0},
     'pearlhash': {'enabled': False, 'pool': 'prl.kryptex.network:8048',
                   'duration': 600, 'warmup': 300, 'interval': 10, 'startup_timeout': 120},
     'llm_serve': {'enabled': False, 'provider': 'transformers', 'endpoint': '',
@@ -54,10 +54,11 @@ def validate_optional_suites(cfg):
         for key in ('iterations', 'size', 'heads', 'head_dim', 'output_len'):
             if key in values and (type(values[key]) is not int or values[key] <= 0):
                 errors.append(f'{suite}.{key} must be a positive integer')
-        if 'min_duration_s' in values:
-            duration = values['min_duration_s']
-            if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration) or not 0 <= duration <= 3600:
-                errors.append(f'{suite}.min_duration_s must be finite and between 0 and 3600')
+        for key in ('min_duration_s', 'warmup_s'):
+            if key in values:
+                duration = values[key]
+                if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration) or not 0 <= duration <= 3600:
+                    errors.append(f'{suite}.{key} must be finite and between 0 and 3600')
         if type(values['warmup']) is not int or values['warmup'] < 0:
             errors.append(f'{suite}.warmup must be a non-negative integer')
         for key in ('sizes', 'batch_sizes', 'concurrency'):
@@ -114,7 +115,7 @@ def smoke_optional_suites(cfg):
         if suite == 'vision_infer':
             values.update(batch_sizes=[1], sizes=[values['sizes'][0]], modes=[values['modes'][0]], iterations=2, min_duration_s=0)
         elif suite == 'kernel_bench':
-            values.update(size=min(values['size'], 64), iterations=2, min_duration_s=0)
+            values.update(size=min(values['size'], 64), iterations=2, min_duration_s=0, warmup_s=0)
         elif suite == 'pearlhash':
             values.update(duration=20, interval=5, startup_timeout=min(values['startup_timeout'], 60))
         else:
@@ -136,7 +137,7 @@ def optional_jobs(cfg):
             keys = ('model', 'weights', 'dtype', 'iterations', 'warmup', 'min_duration_s')
         elif suite == 'kernel_bench':
             combinations = [dict(case=case) for case in values['cases']]
-            keys = ('size', 'dtype', 'iterations', 'warmup', 'heads', 'head_dim', 'min_duration_s')
+            keys = ('size', 'dtype', 'iterations', 'warmup', 'heads', 'head_dim', 'min_duration_s', 'warmup_s')
         elif suite == 'pearlhash':
             selected = cfg.get('gpu_include') or []
             combinations = [dict(mode='single', backend=cfg.get('gpu_backend', 'auto'),

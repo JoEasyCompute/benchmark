@@ -4,6 +4,14 @@ gpu_include: []           # [] = all visible
 repeat: 3                 # repeats per test to average
 results_dir: results
 
+# LLM inference timing windows and power sampling. These values keep results
+# comparable with earlier runs; configs/power-sweep-8gpu.yaml uses steady-state
+# windows for power-limit work.
+measurement:
+  warmup_s: 5
+  duration_s: 30
+  power_interval_s: 0.25
+
 preflight:
   machine_state_strict: false
   blender_strict: false

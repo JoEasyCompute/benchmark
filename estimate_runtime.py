@@ -58,6 +58,9 @@ def main():
         "likely_s": max(60.0, steps * 1.5),
         "max_s": max(150.0, steps * 3.0),
     }
+    if llm_train.get("duration_s"):
+        window = float(llm_train.get("warmup_s", 0) or 0) + float(llm_train["duration_s"])
+        train_per_repeat = {"min_s": window + 15, "likely_s": window + 30, "max_s": window + 90}
     train_total = {k: v * repeat * len(train_world_sizes) for k, v in train_per_repeat.items()}
     sections.append({"suite": "llm_train", "world_sizes": train_world_sizes, **train_total})
     add_range(totals, train_total["min_s"], train_total["likely_s"], train_total["max_s"])
@@ -108,7 +111,9 @@ def main():
         combos = len(batch_sizes) * len(tp_sizes)
     else:
         combos = len(batch_sizes) * sum(1 for tp in tp_sizes if int(tp) == 1)
-    infer_per_combo = {"min_s": 35.0, "likely_s": 55.0, "max_s": 95.0}
+    measurement = cfg.get("measurement") or {}
+    window = float(measurement.get("warmup_s", 5)) + float(measurement.get("duration_s", 30))
+    infer_per_combo = {"min_s": window, "likely_s": window + 20, "max_s": window + 60}
     infer_total = {k: combos * repeat * v for k, v in infer_per_combo.items()}
     sections.append({"suite": "llm_infer", "backend": infer_backend, "multi_gpu_mode": infer_multi_gpu_mode, "combos": combos, **infer_total})
     add_range(totals, infer_total["min_s"], infer_total["likely_s"], infer_total["max_s"])
@@ -124,7 +129,8 @@ def main():
         if case.get('image_size'):
             mode += f" {case['image_size']}px"
         sections.append(dict(suite='llm_infer', mode=mode, combos=len(case['batch_sizes']),
-                             min_s=35 * count, likely_s=55 * count, max_s=95 * count))
+                             min_s=infer_per_combo["min_s"] * count, likely_s=infer_per_combo["likely_s"] * count,
+                             max_s=infer_per_combo["max_s"] * count))
 
     sd_infer = cfg.get("sd_infer", {})
     sd_mode = (sd_infer.get("multi_gpu_mode", "single") or "single").lower()
@@ -137,6 +143,8 @@ def main():
             low, likely, high = 35.0, 70.0, 140.0
         else:
             low, likely, high = 70.0, 140.0, 260.0
+        extra = float(sd_infer.get("warmup_s", 0) or 0) + float(sd_infer.get("min_duration_s", 0) or 0)
+        low, likely, high = low + extra, likely + extra, high + extra
         sd_min += low * repeat
         sd_likely += likely * repeat
         sd_max += high * repeat
@@ -166,7 +174,17 @@ def main():
                 low, likely, high = 70.0, 150.0, 300.0
             else:
                 low, likely, high = 25.0, 60.0, 150.0
-            modes = 1 if cfg.get('benchmark_profile') == 'single_gpu_baseline' else 2
+            mode_names = (['single'] if cfg.get('benchmark_profile') == 'single_gpu_baseline'
+                          else blender.get('modes') or ['single', 'all'])
+            modes = len(mode_names)
+            sustained = float(blender.get('min_render_s', 0) or 0)
+            if sustained:
+                # Warm-up render plus the sustained window; per_gpu also waits for the shared start.
+                low, likely, high = low + sustained, likely + sustained, high + sustained
+                sync = float(blender.get('sync_delay_s', 90) or 0) if 'per_gpu' in mode_names else 0.0
+                blend_min += sync * repeat
+                blend_likely += sync * repeat
+                blend_max += sync * repeat
             blend_min += low * modes * repeat
             blend_likely += likely * modes * repeat
             blend_max += high * modes * repeat
@@ -189,8 +207,13 @@ def main():
         if suite == 'llm_serve':
             duration = float(job['args'][job['args'].index('--duration') + 1])
             likely = duration + 30
+        elif suite == 'kernel_bench':
+            job_args = job['args']
+            extra = sum(float(job_args[job_args.index(flag) + 1]) for flag in ('--warmup-s', '--min-duration-s')
+                        if flag in job_args)
+            likely = 30 + extra
         else:
-            likely = 30 if suite == 'kernel_bench' else 60
+            likely = 60
         sections.append(dict(suite=suite, min_s=likely*.5*repeat, likely_s=likely*repeat, max_s=likely*4*repeat))
     sections = [s for s in sections if (cfg.get('llm_train') or {}).get('enabled', True)
                 or s['suite'] not in ('llm_train', 'llm_train_pair_selection')]
