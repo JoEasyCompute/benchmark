@@ -120,6 +120,34 @@ separate from Docker-managed data. It can be recreated on the next run after
 a reboot. An administrator can also configure it to come up at boot, after
 the underlying Docker volume mounts.
 
+### What runs by default
+
+Plain `./run_all.sh` uses [`config.yaml`](config.yaml), selects all visible GPUs
+of the detected vendor, and runs three repeats. The full run schedules the
+following workloads.
+
+| Enabled by default | Cases |
+| --- | --- |
+| Synthetic LLM training | BF16 at world sizes 1, 2, 4, and the full selected GPU count, with duplicates removed. Sizes above the available count are skipped. The two-GPU case uses a pair-selection probe. |
+| Transformers reference | Qwen3-8B FP16 with per-GPU batches 1, 4, 16, and 64. One replica per selected GPU. |
+| Inference matrix | The text, image-text, BF16 vLLM, and FP8 checkpoint cases listed below. |
+| Stable Diffusion | SD 1.5 at 512×512 and 1024×1024, 20 steps, four images per GPU per batch, one replica per selected GPU. |
+| GPU kernels | 8192×8192 BF16 GEMM and device copy, plus FP8 GEMM on NVIDIA Ada or newer. The FP8 kernel case skips all AMD devices in the current implementation. |
+| Blender Cycles | Blender 5.3.0 renders BMW27, Classroom, and Junkshop on the first selected GPU and on all selected GPUs. Auto mode prefers OptiX on eligible RTX GPUs, falls back to CUDA on NVIDIA, and uses HIP on AMD. |
+| PearlHash | GPU mining over TLS against the configured pool. Tests the first selected GPU and, on multi-GPU hosts, all selected GPUs. |
+
+| Optional | How to enable |
+| --- | --- |
+| Real-model LLM training | Set `llm_train_real.enabled: true`. The supplied case trains Qwen2.5-0.5B on synthetic tokens. |
+| Vision inference | Set `vision_infer.enabled: true`. The supplied case benchmarks ResNet-18 throughput and latency. |
+| LLM serving | Set `llm_serve.enabled: true`. Use the local Transformers worker or configure an external streaming vLLM endpoint. |
+| Power-limit sweep | Run `power_sweep.sh` separately with a list of limits. The supplied eight-GPU sweep config adds steady-state measurement windows and its own workload mix. |
+
+`--smoke` shortens the cases and uses one repeat. `--baseline` selects one GPU
+and normally uses five repeats. Both flags leave opt-in suites disabled unless
+the selected config enables them. Alternate configs can select a different
+workload mix.
+
 ### Standard LLM inference sweep
 
 `run_all.sh` runs the original Qwen3-8B baseline plus the checkpoints in
@@ -129,12 +157,12 @@ the underlying Docker volume mounts.
 |---|---|
 | Text | Qwen2.5 7B Instruct, Llama 3.1 8B Instruct, Mistral 7B Instruct v0.3, Gemma 2 9B Instruct, and Qwen2.5 Coder 7B Instruct. Each runs on one GPU and with one replica per selected GPU. |
 | Image and text | Qwen2-VL 7B Instruct with one deterministic 224px or 448px image per request, on one GPU and with one replica per selected GPU. |
-| vLLM text | Qwen3-8B on 1, 2, 4, and 8 GPUs, Qwen3-32B on 4 and 8 GPUs, and Qwen2.5-72B-Instruct on 8 GPUs. The same matrix applies to CUDA and ROCm. |
+| vLLM text | Qwen3-8B BF16 on 1, 2, 4, and 8 GPUs, Qwen3-8B-FP8 on one GPU, Qwen3-32B BF16 on 4 and 8 GPUs, and Qwen2.5-72B-Instruct BF16 on 8 GPUs. CUDA and ROCm schedule the same cases. The FP8 row records checkpoint quantization and GPU capability. |
 
 Additional cases use batches of 1 and 4 and request 512 text prompt tokens
 and 128 generated tokens. Chat formatting and image tokens are recorded in
 the measured prompt length. Text replica batches are per GPU. vLLM batches are global. Smoke runs take the first case per workload, with short prompts
-and batch size 1. The single-GPU baseline keeps Qwen3-8B vLLM at TP=1.
+and batch size 1. The single-GPU baseline keeps both Qwen3-8B vLLM checkpoints at TP=1.
 
 Accept the checkpoint terms on Hugging Face and provide `HF_TOKEN` or log in
 on the benchmark host for gated checkpoints such as Llama and Gemma. A gated
@@ -142,7 +170,7 @@ model without access, a missing GPU count, or a failed vLLM preflight yields a
 skip row and lets the remaining workloads continue. Each successful row carries
 the resolved checkpoint revision. The large-model rows use the same pinned
 vLLM version and tensor-parallel sizes for cross-host comparisons. An
-eight-GPU host schedules 21 additional configurations across the matrix
+eight-GPU host schedules 22 additional configurations across the matrix
 before counting batches and repeats. Inspect the planned workload with
 `bash run_all.sh --dry-run` and find measured or skipped cases in
 `results/metrics.jsonl` inside the run directory. Set `llm_infer_matrix: []`
@@ -235,8 +263,8 @@ your config to omit the workload.
 
 ### Optional diagnostic suites
 
-Optional diagnostic suites are configured but disabled by default: `vision_infer`,
-`kernel_bench`, and `llm_serve`. Enable them explicitly after validating their
+The opt-in suites in `config.yaml` are `llm_train_real`, `vision_infer`, and
+`llm_serve`. Enable them explicitly after validating their
 runtime dependencies. Serving supports a local Transformers worker or a configured
 streaming vLLM endpoint. See [the expanded suite guide](docs/expanded-benchmarks.md)
 for configuration, metric definitions, energy coverage and hardware rollout steps.
@@ -430,14 +458,14 @@ llm_serve:
 
 This includes all suite families using **local Transformers serving**; no server
 startup is needed. Unless `llm_serve.model` is set, serving uses `llm_infer.model`.
-The four opt-in sections (`llm_train_real`, `vision_infer`, `kernel_bench`,
-`llm_serve`) are disabled in the shipped configuration. `--baseline` does not enable them.
+See [What runs by default](#what-runs-by-default) for the workload mix in
+`config.yaml`. The sample configs can enable a different set of suites.
 
 | Suite / config key | What it measures | Execution behavior |
 | --- | --- | --- |
 | `llm_train` | Synthetic transformer training throughput | Sweeps `world_sizes`; baseline forces `[1]` |
 | `llm_train_real` | Real causal-LM training on fixed synthetic tokens | Single GPU; includes finite loss/gradient checks |
-| `llm_infer` | Offline batched generation | Transformers by default; optional offline vLLM |
+| `llm_infer` | Offline batched generation | Transformers reference plus configured offline vLLM matrix |
 | `sd_infer` | Image-generation throughput | Sweeps image sizes; single or replicated workers |
 | `vision_infer` | Pretrained vision inference throughput and latency | Sweeps sizes/batches; latency mode uses batch one |
 | `kernel_bench` | GEMM, attention and device-copy rates | Sweeps configured cases on one GPU; diagnostic only |
@@ -648,8 +676,8 @@ What "supported" means in the current codebase:
 Important caveat:
 - practical support still depends on your installed ROCm/CUDA stack, PyTorch build, vLLM build, Diffusers stack, and Blender build on the target machine
 - AMD support should be treated as implementation-level support that still requires runtime validation on a real ROCm host
-- the default `llm_infer` path is backend-agnostic `transformers`; `vllm` remains optional and opt-in
-- the default `env_setup.sh` path no longer installs `vllm` or `xformers` on AMD automatically; `llm_infer_vllm` is skipped unless you provide a separately validated ROCm-compatible `vllm` install
+- the reference `llm_infer` path uses Transformers; the standard inference matrix also runs vLLM where preflight passes
+- the runner prepares vLLM in a separate CUDA or ROCm environment during preflight
 - Blender should be pinned to the same version across benchmark hosts; this repo provides [install_blender.sh](./install_blender.sh) for that purpose
 
 ## Runtime Flow
@@ -926,7 +954,7 @@ before synchronized timing.
 GEMM-only: E4M3 inputs with unit scales through `torch._scaled_mm`, BF16 output,
 checked against the same sampled CPU reference. It is skipped on GPUs below
 compute capability 8.9, so Ampere rows show `fp8_tensor_cores_unavailable`.
-The default config enables `gemm` and `memory` at 8192 in BF16 and FP8.
+The default config runs BF16 GEMM and device copy at size 8192, plus FP8 GEMM at the same size on eligible NVIDIA GPUs. The FP8 kernel path currently skips AMD.
 
 ```yaml
 kernel_bench:
@@ -1123,8 +1151,9 @@ run) as `--baseline`.
 
 Low-batch, decode-only bf16 inference is otherwise left out on purpose: it is
 limited by memory bandwidth and does not respond to the power limit. The batch-4
-Qwen3-8B cases stay in as a bf16/FP8 pair: FP8 moves half the bytes per token,
-so it shows whether quantised serving starts to respond. Expect roughly 4-5
+Qwen3-8B cases stay in as a BF16/FP8 pair to measure their power sensitivity.
+FP8 uses half the bytes per quantized weight compared with BF16. Overall memory
+traffic also includes the KV cache, activations, and quantization scales. Expect roughly 4-5
 hours per limit with `repeat: 2`; the first run's `runtime_estimate.json` gives
 the estimate for your host. Run `bash run_all.sh --config configs/power-sweep-8gpu.yaml --smoke`
 once before a sweep.
@@ -1286,7 +1315,7 @@ Single-GPU behavior:
 The script assumes system-level GPU driver setup is already handled outside the repo.
 It detects the responding vendor, or uses `GPU_BACKEND` when explicitly set. The
 runner supplies the backend resolved from its selected config and CLI overrides.
-On AMD, the default setup intentionally skips `vllm` and `xformers` because the common wheels are often CUDA-oriented or otherwise not validated for the target ROCm runtime.
+On AMD, `env_setup.sh` prepares the core environment. The runner separately prepares the pinned ROCm vLLM environment for eligible inference cases.
 
 ## Metadata
 
